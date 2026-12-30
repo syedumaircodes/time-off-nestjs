@@ -15,7 +15,7 @@ import { TimeOffController } from './time-off.controller';
   imports: [
     // 1. Database Connection Configuration
     TypeOrmModule.forRoot({
-      type: 'sqlite',
+      type: 'better-sqlite3',
       database: 'database.sqlite',
       entities: [LeaveBalance, TimeOffRequest, SyncLog],
       synchronize: true, // Auto-creates tables based on entities

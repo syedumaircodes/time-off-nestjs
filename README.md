@@ -14,7 +14,7 @@ The central challenge is distributed consistency — the HCM is the source of tr
 
 | Layer       | Technology                                        |
 | ----------- | ------------------------------------------------- |
-| Framework   | NestJS v11 (Node.js)                              |
+| Framework   | NestJS v12 (Node.js)                              |
 | Database    | SQLite + TypeORM                                  |
 | Concurrency | Manual Optimistic Locking (Atomic Update Pattern) |
 | Resilience  | @nestjs/schedule (Cron recovery)                  |
