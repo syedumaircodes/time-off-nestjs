@@ -6,6 +6,24 @@ import { RequestStatus } from '../src/entities/time-off-request.entity';
 import { TimeOffService } from '../src/time-off.service';
 import { DataSource } from 'typeorm';
 import axios from 'axios';
+import { signAuthToken } from '../src/auth/token.util';
+
+const AUTH_TOKEN_SECRET = 'test-auth-token-secret';
+process.env.AUTH_TOKEN_SECRET = AUTH_TOKEN_SECRET;
+
+function auth(
+  employeeId: string,
+  role: 'employee' | 'manager' | 'admin' = 'employee',
+) {
+  return {
+    Authorization: `Bearer ${signAuthToken(
+      { employeeId, role },
+      AUTH_TOKEN_SECRET,
+    )}`,
+  };
+}
+const managerAuth = auth('manager-1', 'manager');
+const adminAuth = auth('admin-1', 'admin');
 
 const WEBHOOK_SECRET = 'test-webhook-secret';
 process.env.HCM_WEBHOOK_SECRET = WEBHOOK_SECRET;
@@ -70,13 +88,16 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       }).expect(201);
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 4 })
         .expect(201);
       await request(app.getHttpServer())
         .patch(`/requests/${sub.body.id}/approve`)
+        .set(managerAuth)
         .expect(200);
       const balance = await request(app.getHttpServer())
         .get(`/employees/${empId}/balances`)
+        .set(auth(empId))
         .expect(200);
       expect(balance.body[0].availableDays).toBe(6);
     });
@@ -89,6 +110,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       await request(app.getHttpServer())
         .post('/employees/fail_user/requests')
+        .set(auth('fail_user'))
         .send({ locationId: 'loc1', days: 50 })
         .expect(400);
     });
@@ -102,9 +124,11 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const req1 = request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 6 });
       const req2 = request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 6 });
       const [res1, res2] = await Promise.all([req1, req2]);
       const statuses = [res1.status, res2.status];
@@ -121,13 +145,14 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 8 });
       await signedWebhook(app, {
         balances: [{ employeeId: empId, locationId: 'loc1', balance: 5 }],
       });
-      const requests = await request(app.getHttpServer()).get(
-        `/employees/${empId}/requests`,
-      );
+      const requests = await request(app.getHttpServer())
+        .get(`/employees/${empId}/requests`)
+        .set(auth(empId));
       expect(requests.body.find((r: any) => r.id === sub.body.id).status).toBe(
         RequestStatus.FAILED,
       );
@@ -142,13 +167,14 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 3 });
       await axios.post(`${HCM_MOCK_URL}/__admin/configure`, {
         forceErrorCode: 500,
       });
-      const approval = await request(app.getHttpServer()).patch(
-        `/requests/${sub.body.id}/approve`,
-      );
+      const approval = await request(app.getHttpServer())
+        .patch(`/requests/${sub.body.id}/approve`)
+        .set(managerAuth);
       expect(approval.body.status).toBe(RequestStatus.APPROVED);
       expect(approval.body.hcmFiled).toBe(false);
     });
@@ -162,14 +188,17 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 3 });
       const balance = await request(app.getHttpServer())
         .get(`/employees/${empId}/balances`)
+        .set(auth(empId))
         .expect(200);
       expect(balance.body[0].availableDays).toBe(10);
       expect(balance.body[0].reservedDays).toBe(3);
       await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 8 })
         .expect(400);
     });
@@ -183,12 +212,15 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 4 });
       await request(app.getHttpServer())
         .delete(`/employees/${empId}/requests/${sub.body.id}`)
+        .set(auth(empId))
         .expect(200);
       const balance = await request(app.getHttpServer())
         .get(`/employees/${empId}/balances`)
+        .set(auth(empId))
         .expect(200);
       expect(balance.body[0].reservedDays).toBe(0);
     });
@@ -202,14 +234,15 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 8 });
       // Drop HCM balance behind the scenes
       await axios.post(`${HCM_MOCK_URL}/__admin/configure`, {
         balances: [{ employeeId: empId, locationId: 'loc1', balance: 5 }],
       });
-      const approval = await request(app.getHttpServer()).patch(
-        `/requests/${sub.body.id}/approve`,
-      );
+      const approval = await request(app.getHttpServer())
+        .patch(`/requests/${sub.body.id}/approve`)
+        .set(managerAuth);
       expect(approval.status).toBe(400);
     });
   });
@@ -222,16 +255,18 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub1 = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 3 });
       const sub2 = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 6 });
       await signedWebhook(app, {
         balances: [{ employeeId: empId, locationId: 'loc1', balance: 4 }],
       });
-      const reqs = await request(app.getHttpServer()).get(
-        `/employees/${empId}/requests`,
-      );
+      const reqs = await request(app.getHttpServer())
+        .get(`/employees/${empId}/requests`)
+        .set(auth(empId));
       expect(reqs.body.find((r: any) => r.id === sub1.body.id).status).toBe(
         'PENDING',
       );
@@ -249,13 +284,14 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
         .send({ locationId: 'loc1', days: 2 });
       await axios.post(`${HCM_MOCK_URL}/__admin/configure`, {
         forceDelay: 2000,
       }); // Simulate slow network
-      const approval = await request(app.getHttpServer()).patch(
-        `/requests/${sub.body.id}/approve`,
-      );
+      const approval = await request(app.getHttpServer())
+        .patch(`/requests/${sub.body.id}/approve`)
+        .set(managerAuth);
       expect(approval.body.status).toBe('APPROVED');
     });
   });
@@ -269,6 +305,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       const requests = Array.from({ length: 15 }, () =>
         request(app.getHttpServer())
           .post(`/employees/${empId}/requests`)
+          .set(auth(empId))
           .send({ locationId: 'loc1', days: 1 }),
       );
       const results = await Promise.all(requests);
@@ -351,6 +388,105 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
         { timestamp: Date.now() - 10 * 60 * 1000 },
       );
       await req.send().expect(401);
+    });
+  });
+
+  describe('12. Authentication, Authorization & Ownership', () => {
+    it('should reject unauthenticated access to protected endpoints', async () => {
+      await request(app.getHttpServer())
+        .get('/employees/some_user/balances')
+        .expect(401);
+      await request(app.getHttpServer())
+        .post('/employees/some_user/requests')
+        .send({ locationId: 'loc1', days: 1 })
+        .expect(401);
+    });
+
+    it('should reject expired or invalid tokens', async () => {
+      const expired = signAuthToken(
+        { employeeId: 'expired_user', role: 'employee' },
+        AUTH_TOKEN_SECRET,
+        -10,
+      );
+      await request(app.getHttpServer())
+        .get('/employees/expired_user/balances')
+        .set('Authorization', `Bearer ${expired}`)
+        .expect(401);
+      await request(app.getHttpServer())
+        .get('/employees/expired_user/balances')
+        .set('Authorization', 'Bearer not-a-real-token')
+        .expect(401);
+    });
+
+    it('should prevent an employee from reading another employee records', async () => {
+      const victim = 'victim_user';
+      await signedWebhook(app, {
+        balances: [{ employeeId: victim, locationId: 'loc1', balance: 10 }],
+      });
+      await request(app.getHttpServer())
+        .get(`/employees/${victim}/balances`)
+        .set(auth('attacker_user'))
+        .expect(403);
+      await request(app.getHttpServer())
+        .get(`/employees/${victim}/requests`)
+        .set(auth('attacker_user'))
+        .expect(403);
+    });
+
+    it('should prevent an employee from cancelling another employee request', async () => {
+      const victim = 'cancel_victim';
+      await signedWebhook(app, {
+        balances: [{ employeeId: victim, locationId: 'loc1', balance: 10 }],
+      });
+      const sub = await request(app.getHttpServer())
+        .post(`/employees/${victim}/requests`)
+        .set(auth(victim))
+        .send({ locationId: 'loc1', days: 2 })
+        .expect(201);
+
+      // Wrong employee id in the path
+      await request(app.getHttpServer())
+        .delete(`/employees/${victim}/requests/${sub.body.id}`)
+        .set(auth('cancel_attacker'))
+        .expect(403);
+
+      // Own employee id in the path, but someone else's request id
+      await request(app.getHttpServer())
+        .delete(`/employees/cancel_attacker/requests/${sub.body.id}`)
+        .set(auth('cancel_attacker'))
+        .expect(403);
+    });
+
+    it('should require manager or admin role to approve or reject', async () => {
+      const empId = 'approval_user';
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
+      const sub = await request(app.getHttpServer())
+        .post(`/employees/${empId}/requests`)
+        .set(auth(empId))
+        .send({ locationId: 'loc1', days: 2 })
+        .expect(201);
+
+      await request(app.getHttpServer())
+        .patch(`/requests/${sub.body.id}/approve`)
+        .set(auth(empId))
+        .expect(403);
+      await request(app.getHttpServer())
+        .patch(`/requests/${sub.body.id}/reject`)
+        .set(auth(empId))
+        .expect(403);
+    });
+
+    it('should require admin role for manual sync', async () => {
+      await request(app.getHttpServer())
+        .post('/sync/employees/sync_user/locations/loc1')
+        .set(managerAuth)
+        .expect(403);
+      await request(app.getHttpServer())
+        .post('/sync/employees/sync_user/locations/loc1')
+        .set(adminAuth)
+        .expect(201);
     });
   });
 

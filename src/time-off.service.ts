@@ -5,6 +5,7 @@ import {
   Logger,
   NotFoundException,
   BadGatewayException,
+  ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
 import { Repository } from 'typeorm';
@@ -298,7 +299,16 @@ export class TimeOffService {
     req.status = RequestStatus.REJECTED;
     return await this.requestRepo.save(req);
   }
-  async cancelRequest(requestId: string) {
+  async cancelRequest(requestId: string, employeeId: string) {
+    const request = await this.requestRepo.findOne({
+      where: { id: requestId },
+    });
+    if (!request) {
+      throw new NotFoundException('Request not found');
+    }
+    if (request.employeeId !== employeeId) {
+      throw new ForbiddenException('You can only cancel your own requests');
+    }
     return this.rejectRequest(requestId);
   }
 }

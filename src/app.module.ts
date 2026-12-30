@@ -10,6 +10,8 @@ import { SyncLog } from './entities/sync-log.entity';
 // Service & Controller
 import { TimeOffService } from './time-off.service';
 import { TimeOffController } from './time-off.controller';
+import { AuthGuard } from './auth/auth.guard';
+import { RolesGuard } from './auth/roles.guard';
 
 @Module({
   imports: [
@@ -28,6 +30,6 @@ import { TimeOffController } from './time-off.controller';
     ScheduleModule.forRoot(),
   ],
   controllers: [TimeOffController],
-  providers: [TimeOffService],
+  providers: [TimeOffService, AuthGuard, RolesGuard],
 })
 export class AppModule {}

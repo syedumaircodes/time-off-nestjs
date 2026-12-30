@@ -65,13 +65,16 @@ The microservice requires the mock HCM server to be running to simulate real-tim
 node hcm-mock.js
 ```
 
-### 3. Configure the Webhook Secret
+### 3. Configure Secrets
 
-The HCM balance webhook requires HMAC authentication. Set the shared secret in the environment (never hardcode it):
+Set the webhook and API auth secrets in the environment (never hardcode them):
 
 ```bash
 export HCM_WEBHOOK_SECRET="your-strong-shared-secret"
+export AUTH_TOKEN_SECRET="your-auth-signing-secret"
 ```
+
+API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`; roles are `employee`, `manager`, and `admin`. Tokens include an expiry (default 1 hour).
 
 ### 4. Start the Microservice
 
@@ -81,6 +84,18 @@ npm run start
 
 The service will be available at `http://localhost:3000`.
 
+
+## Authentication & Authorization
+
+All endpoints except the HMAC-authenticated HCM webhook require an `Authorization: Bearer <token>` header.
+
+| Role | Access |
+| :--- | :--- |
+| `employee` | Only their own `/employees/:id/...` balances, requests, submissions, and cancellations (ownership enforced by `:id` and request ownership). |
+| `manager` | Read employee records, and approve/reject requests. |
+| `admin` | All manager actions plus manual HCM sync (`/sync/...`). |
+
+Missing, invalid, or expired tokens receive `401 Unauthorized`; insufficient roles or cross-employee access receive `403 Forbidden`.
 
 ## API Surface
 

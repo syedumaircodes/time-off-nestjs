@@ -11,15 +11,22 @@ import {
   Req,
   UnauthorizedException,
   InternalServerErrorException,
+  ForbiddenException,
+  UseGuards,
 } from '@nestjs/common';
 import { TimeOffService } from './time-off.service';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { BatchSyncDto } from './dto/batch-sync.dto';
+import { AuthGuard } from './auth/auth.guard';
+import { RolesGuard } from './auth/roles.guard';
+import { Public, Roles } from './auth/auth.decorators';
+import type { AuthenticatedRequest } from './auth/auth.types';
 import { createHmac, timingSafeEqual } from 'crypto';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 
 @Controller()
+@UseGuards(AuthGuard, RolesGuard)
 export class TimeOffController {
   private readonly logger = new Logger(TimeOffController.name);
 
@@ -32,12 +39,18 @@ export class TimeOffController {
   constructor(private readonly timeOffService: TimeOffService) {}
 
   @Get('employees/:id/balances')
-  async getBalances(@Param('id') id: string) {
+  async getBalances(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    this.assertEmployeeOwnership(req, id);
     return await this.timeOffService.getEmployeeBalances(id);
   }
 
   @Post('employees/:id/requests')
-  async createRequest(@Param('id') id: string, @Body() dto: CreateRequestDto) {
+  async createRequest(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Body() dto: CreateRequestDto,
+  ) {
+    this.assertEmployeeOwnership(req, id);
     return await this.timeOffService.submitRequest(
       id,
       dto.locationId,
@@ -46,26 +59,35 @@ export class TimeOffController {
   }
 
   @Get('employees/:id/requests')
-  async getRequests(@Param('id') id: string) {
+  async getRequests(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+    this.assertEmployeeOwnership(req, id);
     return await this.timeOffService.getEmployeeRequests(id);
   }
 
   @Delete('employees/:id/requests/:requestId')
-  async cancel(@Param('requestId') requestId: string) {
-    return await this.timeOffService.cancelRequest(requestId);
+  async cancel(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Param('requestId') requestId: string,
+  ) {
+    this.assertEmployeeOwnership(req, id);
+    return await this.timeOffService.cancelRequest(requestId, id);
   }
 
   @Patch('requests/:id/approve')
+  @Roles('manager', 'admin')
   async approve(@Param('id') id: string) {
     return await this.timeOffService.approveRequest(id);
   }
 
   @Patch('requests/:id/reject')
+  @Roles('manager', 'admin')
   async reject(@Param('id') id: string) {
     return await this.timeOffService.rejectRequest(id);
   }
 
   @Post('sync/employees/:id/locations/:locationId')
+  @Roles('admin')
   async triggerManualSync(
     @Param('id') id: string,
     @Param('locationId') locationId: string,
@@ -74,6 +96,7 @@ export class TimeOffController {
   }
 
   @Post('webhooks/hcm/balances')
+  @Public()
   async syncBatch(
     @Req() req: RawBodyRequest<Request>,
     @Body() dto: BatchSyncDto,
@@ -85,6 +108,25 @@ export class TimeOffController {
 
     await this.timeOffService.syncBatchBalances(dto.balances);
     return { status: 'success', updated: dto.balances.length };
+  }
+
+  /**
+   * Employees may only act on their own records. Managers and admins may
+   * access any employee's records.
+   */
+  private assertEmployeeOwnership(
+    req: AuthenticatedRequest,
+    employeeId: string,
+  ): void {
+    const user = req.user;
+    if (!user) {
+      throw new UnauthorizedException('Authentication required');
+    }
+    if (user.role === 'employee' && user.employeeId !== employeeId) {
+      throw new ForbiddenException(
+        'You can only access your own employee records',
+      );
+    }
   }
 
   /**
