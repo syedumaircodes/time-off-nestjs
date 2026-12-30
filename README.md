@@ -65,7 +65,15 @@ The microservice requires the mock HCM server to be running to simulate real-tim
 node hcm-mock.js
 ```
 
-### 3. Start the Microservice
+### 3. Configure the Webhook Secret
+
+The HCM balance webhook requires HMAC authentication. Set the shared secret in the environment (never hardcode it):
+
+```bash
+export HCM_WEBHOOK_SECRET="your-strong-shared-secret"
+```
+
+### 4. Start the Microservice
 
 ```bash
 npm run start
@@ -101,8 +109,20 @@ The service will be available at `http://localhost:3000`.
 ### 3. System & Webhook Endpoints
 | Method | Path | Description |
 | :--- | :--- | :--- |
-| **POST** | `/webhooks/hcm/balances` | Batch ingestion from HCM. Processes selective failures and logs sync events. |
+| **POST** | `/webhooks/hcm/balances` | Batch ingestion from HCM. Processes selective failures and logs sync events. Requires HMAC headers (see below). |
 | **POST** | `/sync/employees/:id/locations/:locId` | Admin-only trigger to force a real-time balance refresh from HCM. |
+
+#### Webhook Authentication
+
+Every request to `POST /webhooks/hcm/balances` must include:
+
+| Header | Description |
+| :--- | :--- |
+| `x-hcm-signature` | Hex-encoded HMAC-SHA256 of `${timestamp}.${nonce}.${rawBody}` using `HCM_WEBHOOK_SECRET` |
+| `x-hcm-timestamp` | Unix epoch timestamp in seconds or milliseconds; must be within 5 minutes of server time |
+| `x-hcm-nonce` | Unique value per request (8–200 chars); reused nonces are rejected |
+
+Signatures are verified against the exact raw request bytes using a timing-safe comparison. Missing, invalid, expired, or replayed requests receive `401 Unauthorized`.
 
 
 ## Test Suite

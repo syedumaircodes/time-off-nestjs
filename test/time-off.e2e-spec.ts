@@ -7,6 +7,30 @@ import { TimeOffService } from '../src/time-off.service';
 import { DataSource } from 'typeorm';
 import axios from 'axios';
 
+const WEBHOOK_SECRET = 'test-webhook-secret';
+process.env.HCM_WEBHOOK_SECRET = WEBHOOK_SECRET;
+let webhookNonceCounter = 0;
+
+function signedWebhook(appInstance: INestApplication, payload: unknown) {
+  const raw = JSON.stringify(payload);
+  const timestamp = Date.now().toString();
+  const nonce = `test-nonce-${timestamp}-${++webhookNonceCounter}-${Math.random()
+    .toString(36)
+    .slice(2)}`;
+  const signature = require('crypto')
+    .createHmac('sha256', WEBHOOK_SECRET)
+    .update(`${timestamp}.${nonce}.${raw}`)
+    .digest('hex');
+
+  return request(appInstance.getHttpServer())
+    .post('/webhooks/hcm/balances')
+    .set('Content-Type', 'application/json')
+    .set('x-hcm-signature', signature)
+    .set('x-hcm-timestamp', timestamp)
+    .set('x-hcm-nonce', nonce)
+    .send(raw);
+}
+
 describe('Time-Off Microservice Rigorous Test Suite', () => {
   let app: INestApplication;
   let service: TimeOffService;
@@ -18,7 +42,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       imports: [AppModule],
     }).compile();
 
-    app = moduleFixture.createNestApplication();
+    app = moduleFixture.createNestApplication({ rawBody: true });
     app.useGlobalPipes(new ValidationPipe());
     await app.init();
 
@@ -41,12 +65,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('1. Balance & Request Lifecycle (TRD 7.3)', () => {
     it('should handle the full happy path: Sync -> Submit -> Approve', async () => {
       const empId = 'lifecycle_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        })
-        .expect(201);
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      }).expect(201);
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 4 })
@@ -61,13 +82,11 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
 
     it('should reject submission if local effective balance is insufficient', async () => {
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [
-            { employeeId: 'fail_user', locationId: 'loc1', balance: 10 },
-          ],
-        });
+      await signedWebhook(app, {
+        balances: [
+          { employeeId: 'fail_user', locationId: 'loc1', balance: 10 },
+        ],
+      });
       await request(app.getHttpServer())
         .post('/employees/fail_user/requests')
         .send({ locationId: 'loc1', days: 50 })
@@ -78,11 +97,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('2. Concurrency Control (TRD 3.1 & 4.3)', () => {
     it('should prevent double-spending via simultaneous requests (Optimistic Locking)', async () => {
       const empId = 'race_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const req1 = request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 6 });
@@ -99,19 +116,15 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('3. Defensive HCM Sync Edge Cases (TRD 4.5 & 7.3)', () => {
     it('should auto-fail PENDING requests if Batch Sync reduces balance', async () => {
       const empId = 'defensive_sync_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 8 });
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 5 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 5 }],
+      });
       const requests = await request(app.getHttpServer()).get(
         `/employees/${empId}/requests`,
       );
@@ -124,11 +137,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('4. Resilience & Unavailability (TRD 4.6)', () => {
     it('should implement Optimistic Approval when HCM returns 500', async () => {
       const empId = 'resilience_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 3 });
@@ -146,11 +157,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('5. Unit — Balance Calculation Logic (TRD 7.2)', () => {
     it('should compute effective balance as availableDays minus reservedDays', async () => {
       const empId = 'unit_balance_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 3 });
@@ -169,11 +178,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('6. Request Lifecycle — Cancellation & Rejection (TRD 7.3)', () => {
     it('should restore reservedDays when a PENDING request is cancelled', async () => {
       const empId = 'cancel_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 4 });
@@ -190,11 +197,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('7. Layer 2 — Approval Blocked by Real-Time HCM Re-fetch (TRD 4.4)', () => {
     it('should block approval when HCM live balance is lower than days requested', async () => {
       const empId = 'layer2_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 8 });
@@ -212,22 +217,18 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('8. selective fail only requests that breach the new balance', () => {
     it('should selectively fail breach requests', async () => {
       const empId = 'selective_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub1 = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 3 });
       const sub2 = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 6 });
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 4 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 4 }],
+      });
       const reqs = await request(app.getHttpServer()).get(
         `/employees/${empId}/requests`,
       );
@@ -243,11 +244,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('9. HCM Mock — Additional Error Scenarios (TRD 7.3)', () => {
     it('should treat HCM timeout same as 500', async () => {
       const empId = 'timeout_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
+      });
       const sub = await request(app.getHttpServer())
         .post(`/employees/${empId}/requests`)
         .send({ locationId: 'loc1', days: 2 });
@@ -264,11 +263,9 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   describe('10. Concurrency — Lock Exhaustion (TRD 3.1 & 4.3)', () => {
     it('should return 409 on lock exhaustion', async () => {
       const empId = 'exhaust_user';
-      await request(app.getHttpServer())
-        .post('/webhooks/hcm/balances')
-        .send({
-          balances: [{ employeeId: empId, locationId: 'loc1', balance: 100 }],
-        });
+      await signedWebhook(app, {
+        balances: [{ employeeId: empId, locationId: 'loc1', balance: 100 }],
+      });
       const requests = Array.from({ length: 15 }, () =>
         request(app.getHttpServer())
           .post(`/employees/${empId}/requests`)
@@ -277,6 +274,83 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       const results = await Promise.all(requests);
       const has409 = results.some((r) => r.status === 409);
       expect(results.every((r) => [201, 409].includes(r.status))).toBe(true);
+    });
+  });
+
+  describe('11. Webhook Authentication & Replay Protection', () => {
+    const makeSignedRequest = (
+      payload: unknown,
+      opts: { timestamp?: number; nonce?: string } = {},
+    ) => {
+      const raw = JSON.stringify(payload);
+      const timestamp = String(opts.timestamp ?? Date.now());
+      const nonce =
+        opts.nonce ??
+        `security-nonce-${timestamp}-${Math.random().toString(36).slice(2)}`;
+      const signature = require('crypto')
+        .createHmac('sha256', WEBHOOK_SECRET)
+        .update(`${timestamp}.${nonce}.${raw}`)
+        .digest('hex');
+      return {
+        raw,
+        timestamp,
+        nonce,
+        signature,
+        send: () =>
+          request(app.getHttpServer())
+            .post('/webhooks/hcm/balances')
+            .set('Content-Type', 'application/json')
+            .set('x-hcm-signature', signature)
+            .set('x-hcm-timestamp', timestamp)
+            .set('x-hcm-nonce', nonce)
+            .send(raw),
+      };
+    };
+
+    it('should reject requests with no signature headers', async () => {
+      await request(app.getHttpServer())
+        .post('/webhooks/hcm/balances')
+        .send({
+          balances: [
+            { employeeId: 'unsigned', locationId: 'loc1', balance: 99 },
+          ],
+        })
+        .expect(401);
+    });
+
+    it('should reject requests with an invalid signature', async () => {
+      const req = makeSignedRequest({
+        balances: [{ employeeId: 'bad_sig', locationId: 'loc1', balance: 99 }],
+      });
+      await request(app.getHttpServer())
+        .post('/webhooks/hcm/balances')
+        .set('Content-Type', 'application/json')
+        .set('x-hcm-signature', '0'.repeat(64))
+        .set('x-hcm-timestamp', req.timestamp)
+        .set('x-hcm-nonce', req.nonce)
+        .send(req.raw)
+        .expect(401);
+    });
+
+    it('should reject a replayed signed request', async () => {
+      const req = makeSignedRequest(
+        {
+          balances: [{ employeeId: 'replay', locationId: 'loc1', balance: 5 }],
+        },
+        { nonce: 'replay-nonce-12345678' },
+      );
+      await req.send().expect(201);
+      await req.send().expect(401);
+    });
+
+    it('should reject a timestamp outside the replay window', async () => {
+      const req = makeSignedRequest(
+        {
+          balances: [{ employeeId: 'stale', locationId: 'loc1', balance: 5 }],
+        },
+        { timestamp: Date.now() - 10 * 60 * 1000 },
+      );
+      await req.send().expect(401);
     });
   });
 
