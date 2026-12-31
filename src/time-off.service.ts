@@ -17,6 +17,15 @@ import {
 import { SyncLog } from './entities/sync-log.entity';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import axios from 'axios';
+import * as http from 'http';
+import * as https from 'https';
+
+const HCM_CONNECT_TIMEOUT_MS = Number(
+  process.env.HCM_CONNECT_TIMEOUT_MS ?? 500,
+);
+const HCM_READ_TIMEOUT_MS = Number(process.env.HCM_READ_TIMEOUT_MS ?? 1000);
+const HCM_MAX_ATTEMPTS = 3;
+const HCM_RETRY_BASE_DELAY_MS = 150;
 
 class VersionMismatchError extends Error {
   constructor() {
@@ -29,8 +38,50 @@ class VersionMismatchError extends Error {
 export class TimeOffService {
   private readonly logger = new Logger(TimeOffService.name);
   private readonly HCM_URL = 'http://localhost:3001';
+  private readonly hcmClient = axios.create({
+    baseURL: this.HCM_URL,
+    timeout: HCM_READ_TIMEOUT_MS,
+    httpAgent: new http.Agent({ timeout: HCM_CONNECT_TIMEOUT_MS }),
+    httpsAgent: new https.Agent({ timeout: HCM_CONNECT_TIMEOUT_MS }),
+  });
   // SQLite has a single connection, so concurrent transactions cannot overlap.
   private submitQueue: Promise<void> = Promise.resolve();
+
+  /**
+   * Retry only genuinely transient failures: timeouts/network errors, 429, 5xx.
+   * Definitive 4xx responses are never retried and must not be treated as
+   * "HCM down".
+   */
+  private isTransientHcmError(error: unknown): boolean {
+    const err = error as {
+      isAxiosError?: boolean;
+      response?: { status?: number };
+    };
+    if (!err?.isAxiosError) return false;
+    const status = err.response?.status;
+    if (status === undefined) return true;
+    return status === 429 || status >= 500;
+  }
+
+  private async withHcmRetry<T>(request: () => Promise<T>): Promise<T> {
+    let lastError: unknown;
+    for (let attempt = 1; attempt <= HCM_MAX_ATTEMPTS; attempt++) {
+      try {
+        return await request();
+      } catch (error) {
+        lastError = error;
+        if (
+          !this.isTransientHcmError(error) ||
+          attempt === HCM_MAX_ATTEMPTS
+        ) {
+          throw error;
+        }
+        const delay = HCM_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
+        await new Promise((resolve) => setTimeout(resolve, delay));
+      }
+    }
+    throw lastError;
+  }
 
   constructor(
     @InjectRepository(LeaveBalance)
@@ -274,20 +325,40 @@ export class TimeOffService {
     // LAYER 2: real-time HCM balance check
     let hcmRes;
     try {
-      hcmRes = await axios.get(
-        `${this.HCM_URL}/balances/${request.employeeId}/${request.locationId}`,
+      hcmRes = await this.withHcmRetry(() =>
+        this.hcmClient.get(
+          `/balances/${request.employeeId}/${request.locationId}`,
+        ),
       );
     } catch (error) {
-      if (error.response?.status === 400) {
+      const status = (error as { response?: { status?: number } })?.response
+        ?.status;
+      if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+        const failureReason =
+          status === 400
+            ? 'HCM_BALANCE_CHECK_REJECTED'
+            : `HCM_BALANCE_CHECK_REJECTED_${status}`;
         await this.finalizeApproval(requestId, {
           status: RequestStatus.FAILED,
           hcmFiled: false,
-          failureReason: 'HCM_BALANCE_CHECK_REJECTED',
+          failureReason,
           releaseReserved: true,
         });
-        throw new BadGatewayException('HCM rejected balance check (400)');
+        throw new BadGatewayException(
+          `HCM rejected balance check (${status})`,
+        );
       }
-      // HCM unavailable: optimistically approve, cron will file idempotently.
+      if (!this.isTransientHcmError(error)) {
+        await this.finalizeApproval(requestId, {
+          status: RequestStatus.FAILED,
+          hcmFiled: false,
+          failureReason: 'HCM_BALANCE_CHECK_ERROR',
+          releaseReserved: true,
+        });
+        throw new BadGatewayException('HCM balance check failed');
+      }
+      // HCM unavailable (transient failure after retries): optimistically
+      // approve, cron will file idempotently.
       this.logger.warn(`HCM Down. Optimistic Approval for ${requestId}`);
       return await this.finalizeApproval(requestId, {
         status: RequestStatus.APPROVED,
@@ -309,29 +380,44 @@ export class TimeOffService {
 
     // LAYER 3: File to HCM with a stable idempotency key (the request id).
     try {
-      await axios.post(
-        `${this.HCM_URL}/time-off`,
-        {
-          requestId: request.id,
-          employeeId: request.employeeId,
-          locationId: request.locationId,
-          days: request.daysRequested,
-        },
-        { headers: { 'Idempotency-Key': request.id } },
+      await this.withHcmRetry(() =>
+        this.hcmClient.post(
+          `/time-off`,
+          {
+            requestId: request.id,
+            employeeId: request.employeeId,
+            locationId: request.locationId,
+            days: request.daysRequested,
+          },
+          { headers: { 'Idempotency-Key': request.id } },
+        ),
       );
       return await this.finalizeApproval(requestId, {
         status: RequestStatus.APPROVED,
         hcmFiled: true,
       });
     } catch (error) {
-      if (error.response?.status === 400) {
+      const status = (error as { response?: { status?: number } })?.response
+        ?.status;
+      if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+        const failureReason =
+          status === 400 ? 'HCM_REJECTED_400' : `HCM_REJECTED_${status}`;
         await this.finalizeApproval(requestId, {
           status: RequestStatus.FAILED,
           hcmFiled: false,
-          failureReason: 'HCM_REJECTED_400',
+          failureReason,
           releaseReserved: true,
         });
-        throw new BadGatewayException('HCM rejected request (400)');
+        throw new BadGatewayException(`HCM rejected request (${status})`);
+      }
+      if (!this.isTransientHcmError(error)) {
+        await this.finalizeApproval(requestId, {
+          status: RequestStatus.FAILED,
+          hcmFiled: false,
+          failureReason: 'HCM_REQUEST_ERROR',
+          releaseReserved: true,
+        });
+        throw new BadGatewayException('HCM request failed');
       }
 
       // TRD 4.6 Resilience: local approval, cron retries with same key.
@@ -423,21 +509,45 @@ export class TimeOffService {
     });
     for (const req of unfiled) {
       try {
-        await axios.post(
-          `${this.HCM_URL}/time-off`,
-          {
-            requestId: req.id,
-            employeeId: req.employeeId,
-            locationId: req.locationId,
-            days: req.daysRequested,
-          },
-          { headers: { 'Idempotency-Key': req.id } },
+        await this.withHcmRetry(() =>
+          this.hcmClient.post(
+            `/time-off`,
+            {
+              requestId: req.id,
+              employeeId: req.employeeId,
+              locationId: req.locationId,
+              days: req.daysRequested,
+            },
+            { headers: { 'Idempotency-Key': req.id } },
+          ),
         );
         await this.requestRepo.update(
           { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
           { hcmFiled: true },
         );
-      } catch (e) {}
+      } catch (error) {
+        const status = (error as { response?: { status?: number } })?.response
+          ?.status;
+        if (
+          status !== undefined &&
+          status >= 400 &&
+          status < 500 &&
+          status !== 429
+        ) {
+          // Definitive rejection: stop retrying and record why it failed.
+          await this.requestRepo.update(
+            { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
+            { failureReason: `HCM_REJECTED_${status}` },
+          );
+          this.logger.warn(
+            `HCM definitively rejected unfiled request ${req.id} (${status})`,
+          );
+        } else {
+          this.logger.warn(
+            `HCM unavailable while filing request ${req.id}; will retry`,
+          );
+        }
+      }
     }
 
     // Recover requests claimed but never finalized (e.g. process crash or
@@ -448,41 +558,57 @@ export class TimeOffService {
     });
     for (const req of processing) {
       try {
-        await axios.post(
-          `${this.HCM_URL}/time-off`,
-          {
-            requestId: req.id,
-            employeeId: req.employeeId,
-            locationId: req.locationId,
-            days: req.daysRequested,
-          },
-          { headers: { 'Idempotency-Key': req.id } },
+        await this.withHcmRetry(() =>
+          this.hcmClient.post(
+            `/time-off`,
+            {
+              requestId: req.id,
+              employeeId: req.employeeId,
+              locationId: req.locationId,
+              days: req.daysRequested,
+            },
+            { headers: { 'Idempotency-Key': req.id } },
+          ),
         );
         await this.finalizeApproval(req.id, {
           status: RequestStatus.APPROVED,
           hcmFiled: true,
         });
       } catch (error) {
-        if (error.response?.status === 400) {
+        const status = (error as { response?: { status?: number } })?.response
+          ?.status;
+        if (
+          status !== undefined &&
+          status >= 400 &&
+          status < 500 &&
+          status !== 429
+        ) {
           await this.finalizeApproval(req.id, {
             status: RequestStatus.FAILED,
             hcmFiled: false,
-            failureReason: 'HCM_REJECTED_400',
+            failureReason:
+              status === 400 ? 'HCM_REJECTED_400' : `HCM_REJECTED_${status}`,
             releaseReserved: true,
           });
-        } else {
+        } else if (this.isTransientHcmError(error)) {
+          // Transient failure: keep the optimistic approval; the unfiled loop
+          // will retry the filing with the same idempotency key.
           await this.finalizeApproval(req.id, {
             status: RequestStatus.APPROVED,
             hcmFiled: false,
           });
+        } else {
+          this.logger.warn(
+            `Unexpected error finalizing request ${req.id}; leaving PROCESSING`,
+          );
         }
       }
     }
   }
 
   async manualSync(employeeId: string, locationId: string) {
-    const res = await axios.get(
-      `${this.HCM_URL}/balances/${employeeId}/${locationId}`,
+    const res = await this.withHcmRetry(() =>
+      this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
     );
     const available = Math.max(0, res.data.balance);
 
