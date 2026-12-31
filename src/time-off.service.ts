@@ -432,74 +432,134 @@ export class TimeOffService {
   /**
    * TRD 4.5 & 7.3: Selective Failure Logic
    */
+  private async syncSingleBalance(item: {
+    employeeId: string;
+    locationId: string;
+    balance: number;
+  }) {
+    const maxAttempts = 5;
+    let attempt = 0;
+
+    while (attempt < maxAttempts) {
+      try {
+        return await this.runExclusive(() =>
+          this.dataSource.transaction(async (manager) => {
+            const balanceRepo = manager.getRepository(LeaveBalance);
+            const requestRepo = manager.getRepository(TimeOffRequest);
+            const available = Math.max(0, item.balance);
+
+            let local = await balanceRepo.findOne({
+              where: {
+                employeeId: item.employeeId,
+                locationId: item.locationId,
+              },
+            });
+
+            let isNew = false;
+            if (!local) {
+              isNew = true;
+              local = await balanceRepo.save(
+                balanceRepo.create({
+                  employeeId: item.employeeId,
+                  locationId: item.locationId,
+                  availableDays: available,
+                  reservedDays: 0,
+                }),
+              );
+            }
+
+            // TRD 4.5: Selective Fail. Check requests one-by-one.
+            const pendings = await requestRepo.find({
+              where: {
+                employeeId: item.employeeId,
+                locationId: item.locationId,
+                status: RequestStatus.PENDING,
+              },
+              order: { createdAt: 'ASC' }, // Oldest requests get priority
+            });
+
+            let trackedAvailable = available;
+            let reservedDays = local.reservedDays;
+            for (const req of pendings) {
+              if (req.daysRequested <= trackedAvailable) {
+                // This request still fits in the new balance
+                trackedAvailable -= req.daysRequested;
+              } else {
+                // This request breaches the new balance - FAIL IT. Use a
+                // conditional update so a concurrent state change is not
+                // overwritten by a stale entity save.
+                const result = await requestRepo.update(
+                  { id: req.id, status: RequestStatus.PENDING },
+                  {
+                    status: RequestStatus.FAILED,
+                    failureReason: 'BALANCE_REDUCED_BY_HCM',
+                  },
+                );
+                if (result.affected) {
+                  reservedDays = Math.max(
+                    0,
+                    reservedDays - req.daysRequested,
+                  );
+                }
+                // trackedAvailable doesn't change because this request is no
+                // longer reserved
+              }
+            }
+
+            // Single versioned balance write after the loop, never inside it.
+            if (!isNew) {
+              await this.updateBalanceVersioned(manager, local, {
+                availableDays: available,
+                reservedDays,
+              });
+            }
+          }),
+        );
+      } catch (error) {
+        if (error instanceof VersionMismatchError && attempt < maxAttempts - 1) {
+          attempt++;
+          await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+          continue;
+        }
+        throw error;
+      }
+    }
+    throw new ConflictException('High contention while syncing balance.');
+  }
+
   async syncBatchBalances(
     balances: { employeeId: string; locationId: string; balance: number }[],
   ) {
     for (const item of balances) {
-      await this.runExclusive(() =>
-        this.dataSource.transaction(async (manager) => {
-          const balanceRepo = manager.getRepository(LeaveBalance);
-          const requestRepo = manager.getRepository(TimeOffRequest);
-          const available = Math.max(0, item.balance);
-
-          let local = await balanceRepo.findOne({
-            where: {
-              employeeId: item.employeeId,
-              locationId: item.locationId,
-            },
-          });
-
-          let isNew = false;
-          if (!local) {
-            isNew = true;
-            local = await balanceRepo.save(
-              balanceRepo.create({
-                employeeId: item.employeeId,
-                locationId: item.locationId,
-                availableDays: available,
-                reservedDays: 0,
-              }),
-            );
-          }
-
-          // TRD 4.5: Selective Fail. Check requests one-by-one.
-          const pendings = await requestRepo.find({
-            where: {
-              employeeId: item.employeeId,
-              locationId: item.locationId,
-              status: RequestStatus.PENDING,
-            },
-            order: { createdAt: 'ASC' }, // Oldest requests get priority
-          });
-
-          let trackedAvailable = available;
-          let reservedDays = local.reservedDays;
-          for (const req of pendings) {
-            if (req.daysRequested <= trackedAvailable) {
-              // This request still fits in the new balance
-              trackedAvailable -= req.daysRequested;
-            } else {
-              // This request breaches the new balance - FAIL IT
-              req.status = RequestStatus.FAILED;
-              req.failureReason = 'BALANCE_REDUCED_BY_HCM';
-              reservedDays = Math.max(0, reservedDays - req.daysRequested);
-              await requestRepo.save(req);
-              // trackedAvailable doesn't change because this request is no longer reserved
-            }
-          }
-
-          if (!isNew) {
-            await this.updateBalanceVersioned(manager, local, {
-              availableDays: available,
-              reservedDays,
-            });
-          }
-        }),
-      );
+      try {
+        await this.syncSingleBalance(item);
+        await this.syncLogRepo.save(
+          this.syncLogRepo.create({
+            syncType: 'BATCH',
+            employeeId: item.employeeId,
+            status: 'SUCCESS',
+            details: `locationId=${item.locationId}; balance=${Math.max(
+              0,
+              item.balance,
+            )}`,
+          }),
+        );
+      } catch (error) {
+        const message =
+          error instanceof Error ? error.message : String(error);
+        this.logger.error(
+          `Batch sync failed for ${item.employeeId}/${item.locationId}: ${message}`,
+        );
+        await this.syncLogRepo.save(
+          this.syncLogRepo.create({
+            syncType: 'BATCH',
+            employeeId: item.employeeId,
+            status: 'FAILURE',
+            details: `locationId=${item.locationId}; error=${message}`,
+          }),
+        );
+      }
     }
-    await this.syncLogRepo.save(
-      this.syncLogRepo.create({ syncType: 'BATCH', status: 'SUCCESS' }),
-    );
   }
 
   @Cron(CronExpression.EVERY_MINUTE)
