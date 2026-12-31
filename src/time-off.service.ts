@@ -38,6 +38,12 @@ class VersionMismatchError extends Error {
 export class TimeOffService {
   private readonly logger = new Logger(TimeOffService.name);
   private readonly HCM_URL = 'http://localhost:3001';
+  private static readonly HCM_CRON_MAX_RETRIES = 5;
+  private static readonly HCM_CRON_BATCH_SIZE = 100;
+  private static readonly HCM_RETRY_BASE_DELAY_MS = 60_000;
+  private static readonly HCM_RETRY_MAX_DELAY_MS = 30 * 60_000;
+  private static readonly HCM_CLAIM_LEASE_MS = 5 * 60_000;
+  private static readonly PROCESSING_STALE_MS = 5 * 60_000;
   private readonly hcmClient = axios.create({
     baseURL: this.HCM_URL,
     timeout: HCM_READ_TIMEOUT_MS,
@@ -361,6 +367,9 @@ export class TimeOffService {
         if (outcome.hcmFiled !== undefined) {
           request.hcmFiled = outcome.hcmFiled;
         }
+        if (outcome.hcmFiled === true) {
+          request.nextRetryAt = null;
+        }
         if (outcome.failureReason !== undefined) {
           request.failureReason = outcome.failureReason;
         }
@@ -617,11 +626,163 @@ export class TimeOffService {
     }
   }
 
+  private hcmRetryDelayMs(retryCount: number): number {
+    return Math.min(
+      TimeOffService.HCM_RETRY_BASE_DELAY_MS *
+        2 ** Math.max(0, retryCount - 1),
+      TimeOffService.HCM_RETRY_MAX_DELAY_MS,
+    );
+  }
+
+  private definitiveHcmStatus(error: unknown): number | undefined {
+    const status = (error as { response?: { status?: number } })?.response
+      ?.status;
+    if (
+      status !== undefined &&
+      status >= 400 &&
+      status < 500 &&
+      status !== 429
+    ) {
+      return status;
+    }
+    return undefined;
+  }
+
+  /**
+   * Atomically lease eligible APPROVED/unfiled requests to this worker.
+   * The conditional UPDATE ensures overlapping cron runs or multiple
+   * instances cannot file the same request concurrently.
+   */
+  private async claimUnfiledForRetry(now: number): Promise<TimeOffRequest[]> {
+    const leaseUntil = now + TimeOffService.HCM_CLAIM_LEASE_MS;
+    const candidates = await this.requestRepo
+      .createQueryBuilder('r')
+      .where('r.status = :status', { status: RequestStatus.APPROVED })
+      .andWhere('r.hcmFiled = :filed', { filed: false })
+      .andWhere('r.hcmRetryCount < :max', {
+        max: TimeOffService.HCM_CRON_MAX_RETRIES,
+      })
+      .andWhere('(r.nextRetryAt IS NULL OR r.nextRetryAt <= :now)', { now })
+      .orderBy('r.createdAt', 'ASC')
+      .take(TimeOffService.HCM_CRON_BATCH_SIZE)
+      .getMany();
+
+    const claimed: TimeOffRequest[] = [];
+    for (const candidate of candidates) {
+      const result = await this.requestRepo
+        .createQueryBuilder()
+        .update(TimeOffRequest)
+        .set({ nextRetryAt: leaseUntil })
+        .where('id = :id', { id: candidate.id })
+        .andWhere('status = :status', { status: RequestStatus.APPROVED })
+        .andWhere('hcmFiled = :filed', { filed: false })
+        .andWhere('(nextRetryAt IS NULL OR nextRetryAt <= :now)', { now })
+        .execute();
+      if (result.affected) {
+        candidate.nextRetryAt = leaseUntil;
+        claimed.push(candidate);
+      }
+    }
+    return claimed;
+  }
+
+  /**
+   * Atomically lease stale PROCESSING requests (e.g. process crash mid-approval).
+   */
+  private async claimStaleProcessing(now: number): Promise<TimeOffRequest[]> {
+    const leaseUntil = now + TimeOffService.HCM_CLAIM_LEASE_MS;
+    const staleBefore =
+      now - TimeOffService.PROCESSING_STALE_MS;
+    const candidates = await this.requestRepo
+      .createQueryBuilder('r')
+      .where('r.status = :status', { status: RequestStatus.PROCESSING })
+      .andWhere('r.hcmRetryCount < :max', {
+        max: TimeOffService.HCM_CRON_MAX_RETRIES,
+      })
+      .andWhere('(r.nextRetryAt IS NULL OR r.nextRetryAt <= :now)', { now })
+      .orderBy('r.createdAt', 'ASC')
+      .take(TimeOffService.HCM_CRON_BATCH_SIZE)
+      .getMany();
+
+    const claimed: TimeOffRequest[] = [];
+    for (const candidate of candidates) {
+      if (new Date(candidate.updatedAt).getTime() > staleBefore) continue;
+      const result = await this.requestRepo
+        .createQueryBuilder()
+        .update(TimeOffRequest)
+        .set({ nextRetryAt: leaseUntil })
+        .where('id = :id', { id: candidate.id })
+        .andWhere('status = :status', { status: RequestStatus.PROCESSING })
+        .andWhere('(nextRetryAt IS NULL OR nextRetryAt <= :now)', { now })
+        .execute();
+      if (result.affected) {
+        candidate.nextRetryAt = leaseUntil;
+        claimed.push(candidate);
+      }
+    }
+    return claimed;
+  }
+
+  private async recordHcmFilingFailure(
+    req: TimeOffRequest,
+    error: unknown,
+  ): Promise<void> {
+    const message = error instanceof Error ? error.message : String(error);
+    const definitiveStatus = this.definitiveHcmStatus(error);
+    if (definitiveStatus !== undefined) {
+      await this.requestRepo.update(
+        { id: req.id },
+        {
+          status: RequestStatus.DEAD_LETTER,
+          hcmFiled: false,
+          failureReason: `HCM_REJECTED_${definitiveStatus}`,
+          nextRetryAt: null,
+        },
+      );
+      this.logger.warn(
+        `HCM definitively rejected request ${req.id} (${definitiveStatus}); dead-lettered`,
+      );
+      return;
+    }
+
+    const retryCount = req.hcmRetryCount + 1;
+    if (retryCount >= TimeOffService.HCM_CRON_MAX_RETRIES) {
+      await this.requestRepo.update(
+        { id: req.id },
+        {
+          status: RequestStatus.DEAD_LETTER,
+          hcmFiled: false,
+          hcmRetryCount: retryCount,
+          failureReason: `HCM_RETRY_EXHAUSTED: ${message}`.slice(0, 500),
+          nextRetryAt: null,
+        },
+      );
+      this.logger.error(
+        `HCM filing for request ${req.id} exhausted ${retryCount} retries: ${message}`,
+      );
+      return;
+    }
+
+    const delay = this.hcmRetryDelayMs(retryCount);
+    await this.requestRepo.update(
+      { id: req.id },
+      {
+        status: RequestStatus.APPROVED,
+        hcmFiled: false,
+        hcmRetryCount: retryCount,
+        nextRetryAt: Date.now() + delay,
+        failureReason: `HCM_FILING_FAILED: ${message}`.slice(0, 500),
+      },
+    );
+    this.logger.warn(
+      `HCM filing failed for request ${req.id} (attempt ${retryCount}/${TimeOffService.HCM_CRON_MAX_RETRIES}); retrying in ${delay}ms: ${message}`,
+    );
+  }
+
   @Cron(CronExpression.EVERY_MINUTE)
   async retryUnfiledDeductions() {
-    const unfiled = await this.requestRepo.find({
-      where: { status: RequestStatus.APPROVED, hcmFiled: false },
-    });
+    const now = Date.now();
+    const unfiled = await this.claimUnfiledForRetry(now);
     for (const req of unfiled) {
       try {
         await this.withHcmRetry(() =>
@@ -638,39 +799,21 @@ export class TimeOffService {
         );
         await this.requestRepo.update(
           { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
-          { hcmFiled: true },
+          {
+            hcmFiled: true,
+            nextRetryAt: null,
+            failureReason: null as unknown as string,
+          },
         );
       } catch (error) {
-        const status = (error as { response?: { status?: number } })?.response
-          ?.status;
-        if (
-          status !== undefined &&
-          status >= 400 &&
-          status < 500 &&
-          status !== 429
-        ) {
-          // Definitive rejection: stop retrying and record why it failed.
-          await this.requestRepo.update(
-            { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
-            { failureReason: `HCM_REJECTED_${status}` },
-          );
-          this.logger.warn(
-            `HCM definitively rejected unfiled request ${req.id} (${status})`,
-          );
-        } else {
-          this.logger.warn(
-            `HCM unavailable while filing request ${req.id}; will retry`,
-          );
-        }
+        await this.recordHcmFilingFailure(req, error);
       }
     }
 
     // Recover requests claimed but never finalized (e.g. process crash or
     // local save failure after HCM accepted the filing). The idempotency key
     // ensures HCM is not debited twice when replaying the filing.
-    const processing = await this.requestRepo.find({
-      where: { status: RequestStatus.PROCESSING },
-    });
+    const processing = await this.claimStaleProcessing(now);
     for (const req of processing) {
       try {
         await this.withHcmRetry(() =>
@@ -690,21 +833,20 @@ export class TimeOffService {
           hcmFiled: true,
         });
       } catch (error) {
-        const status = (error as { response?: { status?: number } })?.response
-          ?.status;
-        if (
-          status !== undefined &&
-          status >= 400 &&
-          status < 500 &&
-          status !== 429
-        ) {
+        const definitiveStatus = this.definitiveHcmStatus(error);
+        if (definitiveStatus !== undefined) {
           await this.finalizeApproval(req.id, {
             status: RequestStatus.FAILED,
             hcmFiled: false,
             failureReason:
-              status === 400 ? 'HCM_REJECTED_400' : `HCM_REJECTED_${status}`,
+              definitiveStatus === 400
+                ? 'HCM_REJECTED_400'
+                : `HCM_REJECTED_${definitiveStatus}`,
             releaseReserved: true,
           });
+          this.logger.warn(
+            `HCM rejected request ${req.id} (${definitiveStatus}) during recovery`,
+          );
         } else if (this.isTransientHcmError(error)) {
           // Transient failure: keep the optimistic approval; the unfiled loop
           // will retry the filing with the same idempotency key.
@@ -712,10 +854,34 @@ export class TimeOffService {
             status: RequestStatus.APPROVED,
             hcmFiled: false,
           });
+          await this.recordHcmFilingFailure(req, error);
         } else {
-          this.logger.warn(
-            `Unexpected error finalizing request ${req.id}; leaving PROCESSING`,
-          );
+          const message =
+            error instanceof Error ? error.message : String(error);
+          const retryCount = req.hcmRetryCount + 1;
+          if (retryCount >= TimeOffService.HCM_CRON_MAX_RETRIES) {
+            await this.finalizeApproval(req.id, {
+              status: RequestStatus.FAILED,
+              hcmFiled: false,
+              failureReason: `HCM_RETRY_EXHAUSTED: ${message}`.slice(0, 500),
+              releaseReserved: true,
+            });
+            this.logger.error(
+              `Finalizing request ${req.id} failed after ${retryCount} attempts: ${message}`,
+            );
+          } else {
+            const delay = this.hcmRetryDelayMs(retryCount);
+            await this.requestRepo.update(
+              { id: req.id },
+              {
+                hcmRetryCount: retryCount,
+                nextRetryAt: Date.now() + delay,
+              },
+            );
+            this.logger.warn(
+              `Unexpected error finalizing request ${req.id}; leaving PROCESSING and retrying in ${delay}ms: ${message}`,
+            );
+          }
         }
       }
     }

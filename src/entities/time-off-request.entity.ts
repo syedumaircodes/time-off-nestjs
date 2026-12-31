@@ -14,6 +14,9 @@ export enum RequestStatus {
   REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
   FAILED = 'FAILED',
+  // Terminal state: HCM filing was rejected or exhausted retries and needs
+  // manual reconciliation. Not picked up by the retry cron.
+  DEAD_LETTER = 'DEAD_LETTER',
 }
 
 @Entity()
@@ -38,6 +41,14 @@ export class TimeOffRequest {
 
   @Column({ nullable: true })
   failureReason: string;
+
+  @Column({ default: 0 })
+  hcmRetryCount: number;
+
+  // Lease/backoff timestamp (epoch ms) for the retry cron. While in the
+  // future, the request is claimed by a worker or waiting for its next retry.
+  @Column({ type: 'bigint', nullable: true })
+  nextRetryAt: number | null;
 
   @CreateDateColumn()
   createdAt: Date;
