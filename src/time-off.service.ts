@@ -154,71 +154,156 @@ export class TimeOffService {
   }
 
   /**
+   * Atomically claim a PENDING request so only one approval can proceed.
+   * Concurrent callers receive a 400 because the request is no longer PENDING.
+   */
+  private async claimPendingRequest(requestId: string) {
+    return this.runExclusive(() =>
+      this.dataSource.transaction(async (manager) => {
+        const requestRepo = manager.getRepository(TimeOffRequest);
+        const result = await requestRepo.update(
+          { id: requestId, status: RequestStatus.PENDING },
+          { status: RequestStatus.PROCESSING },
+        );
+        if (!result.affected) {
+          throw new BadRequestException(
+            'Request is no longer pending or does not exist',
+          );
+        }
+        return await requestRepo.findOneOrFail({ where: { id: requestId } });
+      }),
+    );
+  }
+
+  /**
+   * Persist the terminal approval state and balance movement in one
+   * transaction (local side of the outbox pattern).
+   */
+  private async finalizeApproval(
+    requestId: string,
+    outcome: {
+      status: RequestStatus;
+      hcmFiled?: boolean;
+      failureReason?: string;
+      releaseReserved?: boolean;
+    },
+  ) {
+    return this.runExclusive(() =>
+      this.dataSource.transaction(async (manager) => {
+        const requestRepo = manager.getRepository(TimeOffRequest);
+        const balanceRepo = manager.getRepository(LeaveBalance);
+
+        const request = await requestRepo.findOne({
+          where: { id: requestId },
+        });
+        if (!request) throw new NotFoundException('Request not found');
+
+        const balance = await balanceRepo.findOne({
+          where: {
+            employeeId: request.employeeId,
+            locationId: request.locationId,
+          },
+        });
+        if (!balance) throw new NotFoundException('Balance not found');
+
+        if (outcome.status === RequestStatus.APPROVED) {
+          balance.availableDays -= request.daysRequested;
+          balance.reservedDays -= request.daysRequested;
+        } else if (outcome.releaseReserved) {
+          balance.reservedDays -= request.daysRequested;
+        }
+
+        request.status = outcome.status;
+        if (outcome.hcmFiled !== undefined) {
+          request.hcmFiled = outcome.hcmFiled;
+        }
+        if (outcome.failureReason !== undefined) {
+          request.failureReason = outcome.failureReason;
+        }
+
+        await balanceRepo.save(balance);
+        return await requestRepo.save(request);
+      }),
+    );
+  }
+
+  /**
    * TRD 4.4: Approval with Defensive re-verification
    */
   async approveRequest(requestId: string) {
-    const request = await this.requestRepo.findOne({
-      where: { id: requestId },
-    });
+    // Atomically claim PENDING -> PROCESSING. Only one caller wins.
+    const request = await this.claimPendingRequest(requestId);
 
-    // If syncBatch already failed it, this will throw 400, satisfying Test 7
-    if (!request || request.status !== RequestStatus.PENDING) {
+    // LAYER 2: real-time HCM balance check
+    let hcmRes;
+    try {
+      hcmRes = await axios.get(
+        `${this.HCM_URL}/balances/${request.employeeId}/${request.locationId}`,
+      );
+    } catch (error) {
+      if (error.response?.status === 400) {
+        await this.finalizeApproval(requestId, {
+          status: RequestStatus.FAILED,
+          hcmFiled: false,
+          failureReason: 'HCM_BALANCE_CHECK_REJECTED',
+          releaseReserved: true,
+        });
+        throw new BadGatewayException('HCM rejected balance check (400)');
+      }
+      // HCM unavailable: optimistically approve, cron will file idempotently.
+      this.logger.warn(`HCM Down. Optimistic Approval for ${requestId}`);
+      return await this.finalizeApproval(requestId, {
+        status: RequestStatus.APPROVED,
+        hcmFiled: false,
+      });
+    }
+
+    if (hcmRes.data.balance < request.daysRequested) {
+      await this.finalizeApproval(requestId, {
+        status: RequestStatus.FAILED,
+        hcmFiled: false,
+        failureReason: 'HCM_BALANCE_INSUFFICIENT_AT_APPROVAL',
+        releaseReserved: true,
+      });
       throw new BadRequestException(
-        'Request is no longer pending or does not exist',
+        'Approval blocked: HCM balance insufficient',
       );
     }
 
-    const balance = await this.balanceRepo.findOne({
-      where: { employeeId: request.employeeId, locationId: request.locationId },
-    });
-    if (!balance) throw new NotFoundException('Balance not found');
-
+    // LAYER 3: File to HCM with a stable idempotency key (the request id).
     try {
-      const hcmRes = await axios.get(
-        `${this.HCM_URL}/balances/${request.employeeId}/${request.locationId}`,
+      await axios.post(
+        `${this.HCM_URL}/time-off`,
+        {
+          requestId: request.id,
+          employeeId: request.employeeId,
+          locationId: request.locationId,
+          days: request.daysRequested,
+        },
+        { headers: { 'Idempotency-Key': request.id } },
       );
-
-      // LAYER 2 CHECK: Does the LIVE HCM balance cover THIS specific request?
-      if (hcmRes.data.balance < request.daysRequested) {
-        request.status = RequestStatus.FAILED;
-        request.failureReason = 'HCM_BALANCE_INSUFFICIENT_AT_APPROVAL';
-        balance.reservedDays -= request.daysRequested;
-        await this.balanceRepo.save(balance);
-        await this.requestRepo.save(request);
-        // Throw 400 to satisfy the test requirement
-        throw new BadRequestException(
-          'Approval blocked: HCM balance insufficient',
-        );
-      }
-
-      // LAYER 3: File to HCM
-      await axios.post(`${this.HCM_URL}/time-off`, {
-        employeeId: request.employeeId,
-        locationId: request.locationId,
-        days: request.daysRequested,
+      return await this.finalizeApproval(requestId, {
+        status: RequestStatus.APPROVED,
+        hcmFiled: true,
       });
-
-      request.hcmFiled = true;
-      request.status = RequestStatus.APPROVED;
-      balance.availableDays -= request.daysRequested;
-      balance.reservedDays -= request.daysRequested;
     } catch (error) {
-      if (error instanceof BadRequestException) throw error;
-
       if (error.response?.status === 400) {
+        await this.finalizeApproval(requestId, {
+          status: RequestStatus.FAILED,
+          hcmFiled: false,
+          failureReason: 'HCM_REJECTED_400',
+          releaseReserved: true,
+        });
         throw new BadGatewayException('HCM rejected request (400)');
       }
 
-      // TRD 4.6 Resilience
+      // TRD 4.6 Resilience: local approval, cron retries with same key.
       this.logger.warn(`HCM Down. Optimistic Approval for ${requestId}`);
-      request.status = RequestStatus.APPROVED;
-      request.hcmFiled = false;
-      balance.availableDays -= request.daysRequested;
-      balance.reservedDays -= request.daysRequested;
+      return await this.finalizeApproval(requestId, {
+        status: RequestStatus.APPROVED,
+        hcmFiled: false,
+      });
     }
-
-    await this.balanceRepo.save(balance);
-    return await this.requestRepo.save(request);
   }
 
   /**
@@ -285,14 +370,60 @@ export class TimeOffService {
     });
     for (const req of unfiled) {
       try {
-        await axios.post(`${this.HCM_URL}/time-off`, {
-          employeeId: req.employeeId,
-          locationId: req.locationId,
-          days: req.daysRequested,
-        });
-        req.hcmFiled = true;
-        await this.requestRepo.save(req);
+        await axios.post(
+          `${this.HCM_URL}/time-off`,
+          {
+            requestId: req.id,
+            employeeId: req.employeeId,
+            locationId: req.locationId,
+            days: req.daysRequested,
+          },
+          { headers: { 'Idempotency-Key': req.id } },
+        );
+        await this.requestRepo.update(
+          { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
+          { hcmFiled: true },
+        );
       } catch (e) {}
+    }
+
+    // Recover requests claimed but never finalized (e.g. process crash or
+    // local save failure after HCM accepted the filing). The idempotency key
+    // ensures HCM is not debited twice when replaying the filing.
+    const processing = await this.requestRepo.find({
+      where: { status: RequestStatus.PROCESSING },
+    });
+    for (const req of processing) {
+      try {
+        await axios.post(
+          `${this.HCM_URL}/time-off`,
+          {
+            requestId: req.id,
+            employeeId: req.employeeId,
+            locationId: req.locationId,
+            days: req.daysRequested,
+          },
+          { headers: { 'Idempotency-Key': req.id } },
+        );
+        await this.finalizeApproval(req.id, {
+          status: RequestStatus.APPROVED,
+          hcmFiled: true,
+        });
+      } catch (error) {
+        if (error.response?.status === 400) {
+          await this.finalizeApproval(req.id, {
+            status: RequestStatus.FAILED,
+            hcmFiled: false,
+            failureReason: 'HCM_REJECTED_400',
+            releaseReserved: true,
+          });
+        } else {
+          await this.finalizeApproval(req.id, {
+            status: RequestStatus.APPROVED,
+            hcmFiled: false,
+          });
+        }
+      }
     }
   }
 
@@ -319,17 +450,30 @@ export class TimeOffService {
     });
   }
   async rejectRequest(requestId: string) {
-    const req = await this.requestRepo.findOne({ where: { id: requestId } });
-    if (!req || req.status !== RequestStatus.PENDING) return;
-    const balance = await this.balanceRepo.findOne({
-      where: { employeeId: req.employeeId, locationId: req.locationId },
-    });
-    if (balance) {
-      balance.reservedDays -= req.daysRequested;
-      await this.balanceRepo.save(balance);
-    }
-    req.status = RequestStatus.REJECTED;
-    return await this.requestRepo.save(req);
+    return this.runExclusive(() =>
+      this.dataSource.transaction(async (manager) => {
+        const requestRepo = manager.getRepository(TimeOffRequest);
+        const balanceRepo = manager.getRepository(LeaveBalance);
+
+        const result = await requestRepo.update(
+          { id: requestId, status: RequestStatus.PENDING },
+          { status: RequestStatus.REJECTED },
+        );
+        if (!result.affected) return;
+
+        const req = await requestRepo.findOneOrFail({
+          where: { id: requestId },
+        });
+        const balance = await balanceRepo.findOne({
+          where: { employeeId: req.employeeId, locationId: req.locationId },
+        });
+        if (balance) {
+          balance.reservedDays -= req.daysRequested;
+          await balanceRepo.save(balance);
+        }
+        return req;
+      }),
+    );
   }
   async cancelRequest(requestId: string, employeeId: string) {
     const request = await this.requestRepo.findOne({

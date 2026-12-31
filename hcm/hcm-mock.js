@@ -10,6 +10,9 @@ let hcmBalances = {
 
 let config = { forceErrorCode: null, delay: 0 };
 
+// Idempotency-Key -> last successful response. Replays do not deduct again.
+const idempotencyStore = new Map();
+
 const getKey = (id, loc) => `${id}_${loc}`;
 
 app.get('/balances/:empId/:locId', (req, res) => {
@@ -33,6 +36,13 @@ app.post('/time-off', (req, res) => {
   }
 
   const { employeeId, locationId, days } = req.body;
+  const idempotencyKey = req.get('Idempotency-Key') || req.body.requestId;
+
+  if (idempotencyKey && idempotencyStore.has(idempotencyKey)) {
+    const cached = idempotencyStore.get(idempotencyKey);
+    return res.status(cached.status).json(cached.body);
+  }
+
   const key = getKey(employeeId, locationId);
 
   // Auto-initialize balance if not present (defensive for tests)
@@ -49,7 +59,11 @@ app.post('/time-off', (req, res) => {
     `[HCM] Deducted ${days} from ${key}. New Balance: ${hcmBalances[key].balance}`,
   );
 
-  res.json({ success: true, newBalance: hcmBalances[key].balance });
+  const responseBody = { success: true, newBalance: hcmBalances[key].balance };
+  if (idempotencyKey) {
+    idempotencyStore.set(idempotencyKey, { status: 200, body: responseBody });
+  }
+  res.json(responseBody);
 });
 
 // Admin endpoint for your test suite to manipulate HCM behavior

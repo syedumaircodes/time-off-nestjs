@@ -8,6 +8,8 @@ import {
 
 export enum RequestStatus {
   PENDING = 'PENDING',
+  // Internal claim state while an approval is being processed/filed to HCM.
+  PROCESSING = 'PROCESSING',
   APPROVED = 'APPROVED',
   REJECTED = 'REJECTED',
   CANCELLED = 'CANCELLED',
