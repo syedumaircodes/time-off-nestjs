@@ -49,12 +49,15 @@ export class TimeOffController {
     @Req() req: AuthenticatedRequest,
     @Param('id') id: string,
     @Body() dto: CreateRequestDto,
+    @Headers('idempotency-key') idempotencyKey?: string,
   ) {
     this.assertEmployeeOwnership(req, id);
+    const requestId = idempotencyKey ?? dto.requestId;
     return await this.timeOffService.submitRequest(
       id,
       dto.locationId,
       dto.days,
+      requestId,
     );
   }
 

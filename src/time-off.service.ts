@@ -149,17 +149,35 @@ export class TimeOffService {
   /**
    * TRD 3.1 & 4.3: Concurrency Control via Manual Optimistic Locking
    */
+  private isUniqueConstraintError(error: unknown): boolean {
+    const err = error as {
+      code?: string;
+      message?: string;
+      driverError?: { code?: string; message?: string };
+    };
+    const code = err?.driverError?.code ?? err?.code ?? '';
+    const message = err?.driverError?.message ?? err?.message ?? '';
+    return (
+      code === 'SQLITE_CONSTRAINT' ||
+      code === '23505' ||
+      /UNIQUE constraint failed/i.test(message)
+    );
+  }
+
   async submitRequest(
     employeeId: string,
     locationId: string,
     days: number,
     requestId?: string,
   ) {
-    if (requestId) {
-      const existing = await this.requestRepo.findOne({
-        where: { id: requestId },
-      });
-      if (existing) return existing;
+    if (requestId !== undefined) {
+      if (
+        typeof requestId !== 'string' ||
+        requestId.trim().length === 0 ||
+        requestId.length > 128
+      ) {
+        throw new BadRequestException('Invalid idempotency key');
+      }
     }
 
     const maxRetries = 5;
@@ -171,6 +189,25 @@ export class TimeOffService {
           this.dataSource.transaction(async (manager) => {
             const balanceRepo = manager.getRepository(LeaveBalance);
             const requestRepo = manager.getRepository(TimeOffRequest);
+
+            // Idempotency check inside the serialized transaction so
+            // concurrent duplicates see the committed record.
+            if (requestId) {
+              const existing = await requestRepo.findOne({
+                where: { id: requestId },
+              });
+              if (existing) {
+                if (
+                  existing.employeeId === employeeId &&
+                  existing.locationId === locationId
+                ) {
+                  return existing;
+                }
+                throw new ConflictException(
+                  'Idempotency key already used for another request',
+                );
+              }
+            }
 
             // 1. Fetch fresh balance
             let balance = await balanceRepo.findOne({
@@ -229,6 +266,24 @@ export class TimeOffService {
           // Wait briefly to allow the other request to finish
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
+        }
+        // Another process may have inserted the same idempotency key between
+        // our check and insert; resolve from the committed record.
+        if (requestId && this.isUniqueConstraintError(error)) {
+          const existing = await this.requestRepo.findOne({
+            where: { id: requestId },
+          });
+          if (existing) {
+            if (
+              existing.employeeId === employeeId &&
+              existing.locationId === locationId
+            ) {
+              return existing;
+            }
+            throw new ConflictException(
+              'Idempotency key already used for another request',
+            );
+          }
         }
         throw error;
       }
