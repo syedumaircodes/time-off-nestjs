@@ -8,7 +8,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, Repository } from 'typeorm';
+import { DataSource, EntityManager, Repository } from 'typeorm';
 import { LeaveBalance } from './entities/leave-balance.entity';
 import {
   TimeOffRequest,
@@ -54,6 +54,45 @@ export class TimeOffService {
     } finally {
       release();
     }
+  }
+
+  /**
+   * Central balance mutation: transactional, version-checked write that keeps
+   * reservedDays within [0, availableDays].
+   */
+  private async updateBalanceVersioned(
+    manager: EntityManager,
+    balance: LeaveBalance,
+    changes: {
+      availableDays?: number;
+      reservedDays?: number;
+      lastSyncedAt?: Date;
+    },
+  ): Promise<LeaveBalance> {
+    const balanceRepo = manager.getRepository(LeaveBalance);
+    const availableDays = Math.max(
+      0,
+      changes.availableDays ?? balance.availableDays,
+    );
+    const rawReserved = Math.max(
+      0,
+      changes.reservedDays ?? balance.reservedDays,
+    );
+    const reservedDays = Math.min(rawReserved, availableDays);
+
+    const values: Partial<LeaveBalance> = { availableDays, reservedDays };
+    if (changes.lastSyncedAt !== undefined) {
+      values.lastSyncedAt = changes.lastSyncedAt;
+    }
+
+    const result = await balanceRepo.update(
+      { id: balance.id, version: balance.version },
+      values,
+    );
+    if (!result.affected) {
+      throw new VersionMismatchError();
+    }
+    return await balanceRepo.findOneOrFail({ where: { id: balance.id } });
   }
 
   /**
@@ -114,14 +153,9 @@ export class TimeOffService {
 
             // 3. ATOMIC UPDATE with Version Check
             // This ensures that if another request changed the version, affected will be 0
-            const updateResult = await balanceRepo.update(
-              { id: balance.id, version: balance.version },
-              { reservedDays: balance.reservedDays + days },
-            );
-
-            if (updateResult.affected === 0) {
-              throw new VersionMismatchError();
-            }
+            await this.updateBalanceVersioned(manager, balance, {
+              reservedDays: balance.reservedDays + days,
+            });
 
             // 4. Create Request record (same transaction — rolls back the
             //    reserved days update if this insert fails)
@@ -207,10 +241,14 @@ export class TimeOffService {
         if (!balance) throw new NotFoundException('Balance not found');
 
         if (outcome.status === RequestStatus.APPROVED) {
-          balance.availableDays -= request.daysRequested;
-          balance.reservedDays -= request.daysRequested;
+          await this.updateBalanceVersioned(manager, balance, {
+            availableDays: balance.availableDays - request.daysRequested,
+            reservedDays: balance.reservedDays - request.daysRequested,
+          });
         } else if (outcome.releaseReserved) {
-          balance.reservedDays -= request.daysRequested;
+          await this.updateBalanceVersioned(manager, balance, {
+            reservedDays: balance.reservedDays - request.daysRequested,
+          });
         }
 
         request.status = outcome.status;
@@ -221,7 +259,6 @@ export class TimeOffService {
           request.failureReason = outcome.failureReason;
         }
 
-        await balanceRepo.save(balance);
         return await requestRepo.save(request);
       }),
     );
@@ -313,50 +350,66 @@ export class TimeOffService {
     balances: { employeeId: string; locationId: string; balance: number }[],
   ) {
     for (const item of balances) {
-      let local = await this.balanceRepo.findOne({
-        where: { employeeId: item.employeeId, locationId: item.locationId },
-      });
+      await this.runExclusive(() =>
+        this.dataSource.transaction(async (manager) => {
+          const balanceRepo = manager.getRepository(LeaveBalance);
+          const requestRepo = manager.getRepository(TimeOffRequest);
+          const available = Math.max(0, item.balance);
 
-      if (!local) {
-        local = await this.balanceRepo.save(
-          this.balanceRepo.create({
-            employeeId: item.employeeId,
-            locationId: item.locationId,
-            availableDays: item.balance,
-            reservedDays: 0,
-          }),
-        );
-      } else {
-        local.availableDays = item.balance;
-        await this.balanceRepo.save(local);
-      }
+          let local = await balanceRepo.findOne({
+            where: {
+              employeeId: item.employeeId,
+              locationId: item.locationId,
+            },
+          });
 
-      // TRD 4.5: Selective Fail. Check requests one-by-one.
-      const pendings = await this.requestRepo.find({
-        where: {
-          employeeId: item.employeeId,
-          locationId: item.locationId,
-          status: RequestStatus.PENDING,
-        },
-        order: { createdAt: 'ASC' }, // Oldest requests get priority
-      });
+          let isNew = false;
+          if (!local) {
+            isNew = true;
+            local = await balanceRepo.save(
+              balanceRepo.create({
+                employeeId: item.employeeId,
+                locationId: item.locationId,
+                availableDays: available,
+                reservedDays: 0,
+              }),
+            );
+          }
 
-      let trackedAvailable = local.availableDays;
-      for (const req of pendings) {
-        if (req.daysRequested <= trackedAvailable) {
-          // This request still fits in the new balance
-          trackedAvailable -= req.daysRequested;
-        } else {
-          // This request breaches the new balance - FAIL IT
-          req.status = RequestStatus.FAILED;
-          req.failureReason = 'BALANCE_REDUCED_BY_HCM';
-          local.reservedDays -= req.daysRequested;
+          // TRD 4.5: Selective Fail. Check requests one-by-one.
+          const pendings = await requestRepo.find({
+            where: {
+              employeeId: item.employeeId,
+              locationId: item.locationId,
+              status: RequestStatus.PENDING,
+            },
+            order: { createdAt: 'ASC' }, // Oldest requests get priority
+          });
 
-          await this.requestRepo.save(req);
-          await this.balanceRepo.save(local);
-          // trackedAvailable doesn't change because this request is no longer reserved
-        }
-      }
+          let trackedAvailable = available;
+          let reservedDays = local.reservedDays;
+          for (const req of pendings) {
+            if (req.daysRequested <= trackedAvailable) {
+              // This request still fits in the new balance
+              trackedAvailable -= req.daysRequested;
+            } else {
+              // This request breaches the new balance - FAIL IT
+              req.status = RequestStatus.FAILED;
+              req.failureReason = 'BALANCE_REDUCED_BY_HCM';
+              reservedDays = Math.max(0, reservedDays - req.daysRequested);
+              await requestRepo.save(req);
+              // trackedAvailable doesn't change because this request is no longer reserved
+            }
+          }
+
+          if (!isNew) {
+            await this.updateBalanceVersioned(manager, local, {
+              availableDays: available,
+              reservedDays,
+            });
+          }
+        }),
+      );
     }
     await this.syncLogRepo.save(
       this.syncLogRepo.create({ syncType: 'BATCH', status: 'SUCCESS' }),
@@ -431,13 +484,32 @@ export class TimeOffService {
     const res = await axios.get(
       `${this.HCM_URL}/balances/${employeeId}/${locationId}`,
     );
-    let balance = await this.balanceRepo.findOne({
-      where: { employeeId, locationId },
-    });
-    if (!balance) balance = this.balanceRepo.create({ employeeId, locationId });
-    balance.availableDays = res.data.balance;
-    balance.lastSyncedAt = new Date();
-    return await this.balanceRepo.save(balance);
+    const available = Math.max(0, res.data.balance);
+
+    return this.runExclusive(() =>
+      this.dataSource.transaction(async (manager) => {
+        const balanceRepo = manager.getRepository(LeaveBalance);
+        let balance = await balanceRepo.findOne({
+          where: { employeeId, locationId },
+        });
+        if (!balance) {
+          return await balanceRepo.save(
+            balanceRepo.create({
+              employeeId,
+              locationId,
+              availableDays: available,
+              reservedDays: 0,
+              lastSyncedAt: new Date(),
+            }),
+          );
+        }
+        return await this.updateBalanceVersioned(manager, balance, {
+          availableDays: available,
+          reservedDays: Math.min(balance.reservedDays, available),
+          lastSyncedAt: new Date(),
+        });
+      }),
+    );
   }
 
   async getEmployeeBalances(employeeId: string) {
@@ -468,8 +540,9 @@ export class TimeOffService {
           where: { employeeId: req.employeeId, locationId: req.locationId },
         });
         if (balance) {
-          balance.reservedDays -= req.daysRequested;
-          await balanceRepo.save(balance);
+          await this.updateBalanceVersioned(manager, balance, {
+            reservedDays: balance.reservedDays - req.daysRequested,
+          });
         }
         return req;
       }),
