@@ -8,7 +8,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { Repository } from 'typeorm';
+import { DataSource, Repository } from 'typeorm';
 import { LeaveBalance } from './entities/leave-balance.entity';
 import {
   TimeOffRequest,
@@ -18,10 +18,19 @@ import { SyncLog } from './entities/sync-log.entity';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import axios from 'axios';
 
+class VersionMismatchError extends Error {
+  constructor() {
+    super('VERSION_MISMATCH');
+    this.name = 'VersionMismatchError';
+  }
+}
+
 @Injectable()
 export class TimeOffService {
   private readonly logger = new Logger(TimeOffService.name);
   private readonly HCM_URL = 'http://localhost:3001';
+  // SQLite has a single connection, so concurrent transactions cannot overlap.
+  private submitQueue: Promise<void> = Promise.resolve();
 
   constructor(
     @InjectRepository(LeaveBalance)
@@ -30,7 +39,22 @@ export class TimeOffService {
     private requestRepo: Repository<TimeOffRequest>,
     @InjectRepository(SyncLog)
     private syncLogRepo: Repository<SyncLog>,
+    private dataSource: DataSource,
   ) {}
+
+  private async runExclusive<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.submitQueue;
+    let release: () => void = () => {};
+    this.submitQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
 
   /**
    * TRD 3.1 & 4.3: Concurrency Control via Manual Optimistic Locking
@@ -53,67 +77,75 @@ export class TimeOffService {
 
     while (attempt < maxRetries) {
       try {
-        // 1. Fetch fresh balance
-        let balance = await this.balanceRepo.findOne({
-          where: { employeeId, locationId },
-        });
+        return await this.runExclusive(() =>
+          this.dataSource.transaction(async (manager) => {
+            const balanceRepo = manager.getRepository(LeaveBalance);
+            const requestRepo = manager.getRepository(TimeOffRequest);
 
-        if (!balance) {
-          try {
-            balance = await this.balanceRepo.save(
-              this.balanceRepo.create({
-                employeeId,
-                locationId,
-                availableDays: 0,
-                reservedDays: 0,
-              }),
-            );
-          } catch (e) {
-            balance = await this.balanceRepo.findOne({
+            // 1. Fetch fresh balance
+            let balance = await balanceRepo.findOne({
               where: { employeeId, locationId },
             });
-            if (!balance) throw e;
-          }
-        }
 
-        // 2. Local Validation (Layer 1)
-        const effectiveBalance = balance.availableDays - balance.reservedDays;
-        if (effectiveBalance < days) {
-          throw new BadRequestException('Insufficient balance');
-        }
+            if (!balance) {
+              try {
+                balance = await balanceRepo.save(
+                  balanceRepo.create({
+                    employeeId,
+                    locationId,
+                    availableDays: 0,
+                    reservedDays: 0,
+                  }),
+                );
+              } catch (e) {
+                balance = await balanceRepo.findOne({
+                  where: { employeeId, locationId },
+                });
+                if (!balance) throw e;
+              }
+            }
 
-        // 3. ATOMIC UPDATE with Version Check
-        // This ensures that if another request changed the version, affected will be 0
-        const updateResult = await this.balanceRepo.update(
-          { id: balance.id, version: balance.version },
-          { reservedDays: balance.reservedDays + days },
+            // 2. Local Validation (Layer 1)
+            const effectiveBalance =
+              balance.availableDays - balance.reservedDays;
+            if (effectiveBalance < days) {
+              throw new BadRequestException('Insufficient balance');
+            }
+
+            // 3. ATOMIC UPDATE with Version Check
+            // This ensures that if another request changed the version, affected will be 0
+            const updateResult = await balanceRepo.update(
+              { id: balance.id, version: balance.version },
+              { reservedDays: balance.reservedDays + days },
+            );
+
+            if (updateResult.affected === 0) {
+              throw new VersionMismatchError();
+            }
+
+            // 4. Create Request record (same transaction — rolls back the
+            //    reserved days update if this insert fails)
+            const request = requestRepo.create({
+              id: requestId,
+              employeeId,
+              locationId,
+              daysRequested: days,
+              status: RequestStatus.PENDING,
+            });
+
+            return await requestRepo.save(request);
+          }),
         );
-
-        if (updateResult.affected === 0) {
-          throw new Error('VERSION_MISMATCH');
-        }
-
-        // 4. Create Request record
-        const request = this.requestRepo.create({
-          id: requestId,
-          employeeId,
-          locationId,
-          daysRequested: days,
-          status: RequestStatus.PENDING,
-        });
-
-        return await this.requestRepo.save(request);
       } catch (error) {
-        if (
-          error.message === 'VERSION_MISMATCH' ||
-          error.code === 'SQLITE_CONSTRAINT'
-        ) {
+        // Only optimistic-lock conflicts are retryable; the transaction has
+        // already rolled back the balance update before we get here.
+        if (error instanceof VersionMismatchError) {
           attempt++;
           // Wait briefly to allow the other request to finish
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
         }
-        throw error; // Rethrow actual BadRequestExceptions (400)
+        throw error;
       }
     }
     throw new ConflictException(
