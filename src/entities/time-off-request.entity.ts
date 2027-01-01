@@ -5,7 +5,9 @@ import {
   PrimaryGeneratedColumn,
   CreateDateColumn,
   UpdateDateColumn,
+  Check,
 } from 'typeorm';
+import { halfDayUnitsTransformer } from './half-day.transformer';
 
 export enum RequestStatus {
   PENDING = 'PENDING',
@@ -34,6 +36,10 @@ export enum RequestStatus {
   'nextRetryAt',
   'createdAt',
 ])
+@Check(
+  'CHK_time_off_request_days_requested_half_days',
+  '"daysRequestedHalfDays" > 0 AND "daysRequestedHalfDays" = CAST("daysRequestedHalfDays" AS INTEGER)',
+)
 export class TimeOffRequest {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -44,7 +50,11 @@ export class TimeOffRequest {
   @Column()
   locationId: string;
 
-  @Column({ type: 'float' })
+  @Column({
+    name: 'daysRequestedHalfDays',
+    type: 'integer',
+    transformer: halfDayUnitsTransformer,
+  })
   daysRequested: number;
 
   @Column({ type: 'varchar', default: RequestStatus.PENDING })

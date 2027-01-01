@@ -987,7 +987,15 @@ export class TimeOffService {
     const res = await this.withHcmRetry(() =>
       this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
     );
-    const available = Math.max(0, res.data.balance);
+    const hcmBalance = Number(res.data?.balance);
+    if (
+      !Number.isFinite(hcmBalance) ||
+      hcmBalance < 0 ||
+      !Number.isInteger(hcmBalance * 2)
+    ) {
+      throw new BadGatewayException('HCM returned an invalid balance');
+    }
+    const available = Math.max(0, hcmBalance);
 
     return this.runExclusive(() =>
       this.dataSource.transaction(async (manager) => {

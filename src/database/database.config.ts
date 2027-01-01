@@ -7,6 +7,7 @@ import { TimeOffRequest } from '../entities/time-off-request.entity';
 import { SyncLog } from '../entities/sync-log.entity';
 import { InitialSchema1735689600000 } from '../migrations/1735689600000-InitialSchema';
 import { AddRequestIndexes1735689600001 } from '../migrations/1735689600001-AddRequestIndexes';
+import { UseIntegerHalfDayUnits1735689600002 } from '../migrations/1735689600002-UseIntegerHalfDayUnits';
 
 /**
  * Resolve the SQLite database location.
@@ -53,6 +54,7 @@ export function buildTypeOrmOptions(
     migrations: [
       InitialSchema1735689600000,
       AddRequestIndexes1735689600001,
+      UseIntegerHalfDayUnits1735689600002,
     ],
     migrationsRun: !synchronize,
   };
