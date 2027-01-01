@@ -5,9 +5,7 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * database check constraints. Existing values are rounded to the nearest half
  * day while migrating.
  */
-export class UseIntegerHalfDayUnits1735689600002
-  implements MigrationInterface
-{
+export class UseIntegerHalfDayUnits1735689600002 implements MigrationInterface {
   name = 'UseIntegerHalfDayUnits1735689600002';
 
   public async up(queryRunner: QueryRunner): Promise<void> {
@@ -147,7 +145,9 @@ export class UseIntegerHalfDayUnits1735689600002
       );
     }
 
-    if (await queryRunner.hasColumn('time_off_request', 'daysRequestedHalfDays')) {
+    if (
+      await queryRunner.hasColumn('time_off_request', 'daysRequestedHalfDays')
+    ) {
       await queryRunner.query(`
         CREATE TABLE "time_off_request_old" (
           "id" varchar PRIMARY KEY NOT NULL,

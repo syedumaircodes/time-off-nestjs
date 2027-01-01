@@ -55,9 +55,7 @@ export function buildTypeOrmOptions(
     // held only for local reads/writes.
     enableWAL: true,
     timeout: SQLITE_BUSY_TIMEOUT_MS,
-    prepareDatabase: (db: {
-      pragma: (statement: string) => unknown;
-    }): void => {
+    prepareDatabase: (db: { pragma: (statement: string) => unknown }): void => {
       db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
       db.pragma('synchronous = NORMAL');
     },

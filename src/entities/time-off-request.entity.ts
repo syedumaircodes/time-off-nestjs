@@ -42,7 +42,7 @@ export enum RequestStatus {
 )
 @Check(
   'CHK_time_off_request_status',
-  '"status" IN (\'PENDING\', \'PROCESSING\', \'APPROVED\', \'REJECTED\', \'CANCELLED\', \'FAILED\', \'DEAD_LETTER\')',
+  "\"status\" IN ('PENDING', 'PROCESSING', 'APPROVED', 'REJECTED', 'CANCELLED', 'FAILED', 'DEAD_LETTER')",
 )
 @Check(
   'CHK_time_off_request_failure_reason_length',

@@ -17,7 +17,7 @@ import {
 import { SyncLog } from './entities/sync-log.entity';
 import { Cron, CronExpression } from '@nestjs/schedule';
 import { logStructured, serializeError } from './observability/logger';
-import axios, { AxiosInstance } from 'axios';
+import axios, { AxiosInstance, AxiosResponse } from 'axios';
 import * as http from 'http';
 import * as https from 'https';
 
@@ -29,6 +29,30 @@ class VersionMismatchError extends Error {
     super('VERSION_MISMATCH');
     this.name = 'VersionMismatchError';
   }
+}
+
+/**
+ * Validate an HCM balance payload. Returns the balance in days only when it is
+ * a non-negative multiple of half a day; otherwise returns undefined.
+ */
+function parseHcmBalance(data: unknown): number | undefined {
+  if (typeof data !== 'object' || data === null) return undefined;
+  const raw = (data as { balance?: unknown }).balance;
+  if (
+    typeof raw !== 'number' &&
+    !(typeof raw === 'string' && raw.trim() !== '')
+  ) {
+    return undefined;
+  }
+  const balance = Number(raw);
+  if (
+    !Number.isFinite(balance) ||
+    balance < 0 ||
+    !Number.isInteger(balance * 2)
+  ) {
+    return undefined;
+  }
+  return balance;
 }
 
 @Injectable()
@@ -110,8 +134,7 @@ export class TimeOffService {
     this.HCM_URL = hcmUrl;
     const connectTimeout =
       this.config.get<number>('HCM_CONNECT_TIMEOUT_MS') ?? 500;
-    const readTimeout =
-      this.config.get<number>('HCM_READ_TIMEOUT_MS') ?? 1000;
+    const readTimeout = this.config.get<number>('HCM_READ_TIMEOUT_MS') ?? 1000;
     this.hcmClient = axios.create({
       baseURL: this.HCM_URL,
       timeout: readTimeout,
@@ -445,11 +468,11 @@ export class TimeOffService {
     const request = await this.claimPendingRequest(requestId);
 
     // LAYER 2: real-time HCM balance check
-    let hcmRes;
+    let hcmRes: AxiosResponse<unknown>;
     try {
       hcmRes = await this.withHcmRetry(
         () =>
-          this.hcmClient.get(
+          this.hcmClient.get<unknown>(
             `/balances/${request.employeeId}/${request.locationId}`,
           ),
         {
@@ -462,7 +485,12 @@ export class TimeOffService {
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response
         ?.status;
-      if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+      if (
+        status !== undefined &&
+        status >= 400 &&
+        status < 500 &&
+        status !== 429
+      ) {
         const failureReason =
           status === 400
             ? 'HCM_BALANCE_CHECK_REJECTED'
@@ -473,9 +501,7 @@ export class TimeOffService {
           failureReason,
           releaseReserved: true,
         });
-        throw new BadGatewayException(
-          `HCM rejected balance check (${status})`,
-        );
+        throw new BadGatewayException(`HCM rejected balance check (${status})`);
       }
       if (!this.isTransientHcmError(error)) {
         await this.finalizeApproval(requestId, {
@@ -500,7 +526,17 @@ export class TimeOffService {
       });
     }
 
-    if (hcmRes.data.balance < request.daysRequested) {
+    const hcmBalance = parseHcmBalance(hcmRes.data);
+    if (hcmBalance === undefined) {
+      await this.finalizeApproval(requestId, {
+        status: RequestStatus.FAILED,
+        hcmFiled: false,
+        failureReason: 'HCM_BALANCE_CHECK_INVALID',
+        releaseReserved: true,
+      });
+      throw new BadGatewayException('HCM returned an invalid balance');
+    }
+    if (hcmBalance < request.daysRequested) {
       await this.finalizeApproval(requestId, {
         status: RequestStatus.FAILED,
         hcmFiled: false,
@@ -540,7 +576,12 @@ export class TimeOffService {
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response
         ?.status;
-      if (status !== undefined && status >= 400 && status < 500 && status !== 429) {
+      if (
+        status !== undefined &&
+        status >= 400 &&
+        status < 500 &&
+        status !== 429
+      ) {
         const failureReason =
           status === 400 ? 'HCM_REJECTED_400' : `HCM_REJECTED_${status}`;
         await this.finalizeApproval(requestId, {
@@ -792,8 +833,7 @@ export class TimeOffService {
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
         }
-        const message =
-          error instanceof Error ? error.message : String(error);
+        const message = error instanceof Error ? error.message : String(error);
         for (const item of balances) {
           logStructured('error', 'balance_sync_failed', {
             syncType,
@@ -828,8 +868,7 @@ export class TimeOffService {
 
   private hcmRetryDelayMs(retryCount: number): number {
     return Math.min(
-      TimeOffService.HCM_RETRY_BASE_DELAY_MS *
-        2 ** Math.max(0, retryCount - 1),
+      TimeOffService.HCM_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, retryCount - 1),
       TimeOffService.HCM_RETRY_MAX_DELAY_MS,
     );
   }
@@ -891,8 +930,7 @@ export class TimeOffService {
    */
   private async claimStaleProcessing(now: number): Promise<TimeOffRequest[]> {
     const leaseUntil = now + TimeOffService.HCM_CLAIM_LEASE_MS;
-    const staleBefore =
-      now - TimeOffService.PROCESSING_STALE_MS;
+    const staleBefore = now - TimeOffService.PROCESSING_STALE_MS;
     const candidates = await this.requestRepo
       .createQueryBuilder('r')
       .where('r.status = :status', { status: RequestStatus.PROCESSING })
@@ -1147,17 +1185,15 @@ export class TimeOffService {
     let hcmBalance: number;
     try {
       const res = await this.withHcmRetry(
-        () => this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
+        () =>
+          this.hcmClient.get<unknown>(`/balances/${employeeId}/${locationId}`),
         { operation: 'manual_sync_balance', employeeId, locationId },
       );
-      hcmBalance = Number(res.data?.balance);
-      if (
-        !Number.isFinite(hcmBalance) ||
-        hcmBalance < 0 ||
-        !Number.isInteger(hcmBalance * 2)
-      ) {
+      const parsed = parseHcmBalance(res.data);
+      if (parsed === undefined) {
         throw new BadGatewayException('HCM returned an invalid balance');
       }
+      hcmBalance = parsed;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       logStructured('error', 'manual_sync_hcm_failed', {
@@ -1171,10 +1207,7 @@ export class TimeOffService {
             syncType: 'REALTIME',
             employeeId,
             status: 'FAILURE',
-            details: `locationId=${locationId}; error=${message}`.slice(
-              0,
-              500,
-            ),
+            details: `locationId=${locationId}; error=${message}`.slice(0, 500),
           }),
         );
       } catch (logError) {
@@ -1259,9 +1292,7 @@ export class TimeOffService {
           requiredEmployeeId !== undefined &&
           existing.employeeId !== requiredEmployeeId
         ) {
-          throw new ForbiddenException(
-            'You can only cancel your own requests',
-          );
+          throw new ForbiddenException('You can only cancel your own requests');
         }
 
         const result = await requestRepo.update(

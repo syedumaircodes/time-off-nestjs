@@ -19,23 +19,28 @@ describe('DTO validation', () => {
 
   it('rejects non-half-day and out-of-range request values', async () => {
     expect(
-      await errorsFor(CreateRequestDto, { locationId: 'loc1', days: 0.25 })
-        .then((errors) => errors.length),
+      await errorsFor(CreateRequestDto, {
+        locationId: 'loc1',
+        days: 0.25,
+      }).then((errors) => errors.length),
     ).toBeGreaterThan(0);
     expect(
-      await errorsFor(CreateRequestDto, { locationId: 'loc1', days: 0 })
-        .then((errors) => errors.length),
+      await errorsFor(CreateRequestDto, { locationId: 'loc1', days: 0 }).then(
+        (errors) => errors.length,
+      ),
     ).toBeGreaterThan(0);
     expect(
-      await errorsFor(CreateRequestDto, { locationId: 'loc1', days: 400 })
-        .then((errors) => errors.length),
+      await errorsFor(CreateRequestDto, { locationId: 'loc1', days: 400 }).then(
+        (errors) => errors.length,
+      ),
     ).toBeGreaterThan(0);
   });
 
   it('rejects missing location and non-half-day batch balances', async () => {
     expect(
-      await errorsFor(CreateRequestDto, { days: 1 })
-        .then((errors) => errors.length),
+      await errorsFor(CreateRequestDto, { days: 1 }).then(
+        (errors) => errors.length,
+      ),
     ).toBeGreaterThan(0);
     expect(
       await errorsFor(BatchSyncDto, {

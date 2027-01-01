@@ -1,12 +1,13 @@
 import 'reflect-metadata';
-import {
-  BadGatewayException,
-  BadRequestException,
-} from '@nestjs/common';
+import { BadGatewayException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
-import { DataSource } from 'typeorm';
+import type { AxiosInstance } from 'axios';
+import { DataSource, Repository } from 'typeorm';
 import { LeaveBalance } from './entities/leave-balance.entity';
-import { TimeOffRequest, RequestStatus } from './entities/time-off-request.entity';
+import {
+  TimeOffRequest,
+  RequestStatus,
+} from './entities/time-off-request.entity';
 import { SyncLog } from './entities/sync-log.entity';
 import { TimeOffService } from './time-off.service';
 
@@ -20,11 +21,16 @@ function hcmError(status: number): Error {
   });
 }
 
+function getHcmClient(service: TimeOffService): AxiosInstance {
+  return (service as unknown as { hcmClient: AxiosInstance }).hcmClient;
+}
+
 describe('TimeOffService', () => {
   let dataSource: DataSource;
   let service: TimeOffService;
-  let balanceRepo: ReturnType<DataSource['getRepository']>;
-  let requestRepo: ReturnType<DataSource['getRepository']>;
+  let balanceRepo: Repository<LeaveBalance>;
+  let requestRepo: Repository<TimeOffRequest>;
+  let syncLogRepo: Repository<SyncLog>;
 
   beforeEach(async () => {
     dataSource = new DataSource({
@@ -46,10 +52,11 @@ describe('TimeOffService', () => {
 
     balanceRepo = dataSource.getRepository(LeaveBalance);
     requestRepo = dataSource.getRepository(TimeOffRequest);
+    syncLogRepo = dataSource.getRepository(SyncLog);
     service = new TimeOffService(
-      balanceRepo as any,
-      requestRepo as any,
-      dataSource.getRepository(SyncLog) as any,
+      balanceRepo,
+      requestRepo,
+      syncLogRepo,
       dataSource,
       config,
     );
@@ -79,7 +86,10 @@ describe('TimeOffService', () => {
       service.submitRequest(employeeId, locationId, 2.5),
     ).rejects.toBeInstanceOf(BadRequestException);
 
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(2);
     expect(balance.reservedDays).toBe(0);
     expect(await requestRepo.count()).toBe(0);
@@ -103,7 +113,10 @@ describe('TimeOffService', () => {
       service.submitRequest(employeeId, locationId, 0),
     ).rejects.toBeDefined();
 
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(10);
     expect(balance.reservedDays).toBe(0);
     expect(await requestRepo.count()).toBe(0);
@@ -127,7 +140,10 @@ describe('TimeOffService', () => {
       );
     }
 
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(10);
     expect(balance.reservedDays).toBe(6);
     expect(await requestRepo.count()).toBe(1);
@@ -136,7 +152,7 @@ describe('TimeOffService', () => {
   it('retries transient HCM failures and files the approved request', async () => {
     await seedBalance(10);
     const request = await service.submitRequest(employeeId, locationId, 6);
-    const client = (service as any).hcmClient;
+    const client = getHcmClient(service);
     const getSpy = jest
       .spyOn(client, 'get')
       .mockRejectedValueOnce(hcmError(500))
@@ -153,7 +169,10 @@ describe('TimeOffService', () => {
     expect(approved.status).toBe(RequestStatus.APPROVED);
     expect(approved.hcmFiled).toBe(true);
 
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(4);
     expect(balance.reservedDays).toBe(0);
   });
@@ -161,10 +180,8 @@ describe('TimeOffService', () => {
   it('does not retry definitive HCM 4xx failures and releases reserved days', async () => {
     await seedBalance(10);
     const request = await service.submitRequest(employeeId, locationId, 2);
-    const client = (service as any).hcmClient;
-    const getSpy = jest
-      .spyOn(client, 'get')
-      .mockRejectedValue(hcmError(400));
+    const client = getHcmClient(service);
+    const getSpy = jest.spyOn(client, 'get').mockRejectedValue(hcmError(400));
     const postSpy = jest.spyOn(client, 'post');
 
     await expect(service.approveRequest(request.id)).rejects.toBeInstanceOf(
@@ -177,7 +194,10 @@ describe('TimeOffService', () => {
     const stored = await requestRepo.findOneByOrFail({ id: request.id });
     expect(stored.status).toBe(RequestStatus.FAILED);
     expect(stored.failureReason).toBe('HCM_BALANCE_CHECK_REJECTED');
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.reservedDays).toBe(0);
   });
 
@@ -191,11 +211,14 @@ describe('TimeOffService', () => {
         status: RequestStatus.PENDING,
       }),
     );
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     balance.reservedDays = 2;
     await balanceRepo.save(balance);
 
-    const client = (service as any).hcmClient;
+    const client = getHcmClient(service);
     jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 1 } });
 
     const synced = await service.manualSync(employeeId, locationId);
@@ -208,7 +231,7 @@ describe('TimeOffService', () => {
     expect(stored.status).toBe(RequestStatus.FAILED);
     expect(stored.failureReason).toBe('BALANCE_REDUCED_BY_HCM');
 
-    const logs = await dataSource.getRepository(SyncLog).find();
+    const logs = await syncLogRepo.find();
     expect(logs).toHaveLength(1);
     expect(logs[0].syncType).toBe('REALTIME');
     expect(logs[0].status).toBe('SUCCESS');
@@ -225,11 +248,14 @@ describe('TimeOffService', () => {
         status: RequestStatus.PENDING,
       }),
     );
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     balance.reservedDays = 2;
     await balanceRepo.save(balance);
 
-    const client = (service as any).hcmClient;
+    const client = getHcmClient(service);
     jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 5 } });
 
     const synced = await service.manualSync(employeeId, locationId);
@@ -243,20 +269,21 @@ describe('TimeOffService', () => {
 
   it('manual sync maps HCM failures to BadGateway and records a REALTIME failure log', async () => {
     await seedBalance(10);
-    const client = (service as any).hcmClient;
-    const getSpy = jest
-      .spyOn(client, 'get')
-      .mockRejectedValue(hcmError(400));
+    const client = getHcmClient(service);
+    const getSpy = jest.spyOn(client, 'get').mockRejectedValue(hcmError(400));
 
     await expect(
       service.manualSync(employeeId, locationId),
     ).rejects.toBeInstanceOf(BadGatewayException);
 
     expect(getSpy).toHaveBeenCalledTimes(1);
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(10);
 
-    const logs = await dataSource.getRepository(SyncLog).find();
+    const logs = await syncLogRepo.find();
     expect(logs).toHaveLength(1);
     expect(logs[0].syncType).toBe('REALTIME');
     expect(logs[0].status).toBe('FAILURE');
@@ -266,7 +293,7 @@ describe('TimeOffService', () => {
 
   it('manual sync rejects invalid HCM balance payloads and logs the failure', async () => {
     await seedBalance(10);
-    const client = (service as any).hcmClient;
+    const client = getHcmClient(service);
     jest
       .spyOn(client, 'get')
       .mockResolvedValueOnce({ data: { balance: 1.25 } });
@@ -275,9 +302,12 @@ describe('TimeOffService', () => {
       service.manualSync(employeeId, locationId),
     ).rejects.toBeInstanceOf(BadGatewayException);
 
-    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    const balance = await balanceRepo.findOneByOrFail({
+      employeeId,
+      locationId,
+    });
     expect(balance.availableDays).toBe(10);
-    const logs = await dataSource.getRepository(SyncLog).find();
+    const logs = await syncLogRepo.find();
     expect(logs).toHaveLength(1);
     expect(logs[0].status).toBe('FAILURE');
   });
@@ -300,10 +330,8 @@ describe('TimeOffService', () => {
         hcmFiled: false,
       }),
     );
-    const client = (service as any).hcmClient;
-    const postSpy = jest
-      .spyOn(client, 'post')
-      .mockRejectedValue(hcmError(500));
+    const client = getHcmClient(service);
+    const postSpy = jest.spyOn(client, 'post').mockRejectedValue(hcmError(500));
 
     await service.retryUnfiledDeductions();
 

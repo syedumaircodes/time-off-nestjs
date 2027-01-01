@@ -9,7 +9,8 @@ const CORRELATION_ID_PATTERN = /^[A-Za-z0-9._-]{1,128}$/;
 @Injectable()
 export class CorrelationMiddleware implements NestMiddleware {
   use(req: Request, res: Response, next: NextFunction): void {
-    const header = req.headers['x-correlation-id'] ?? req.headers['x-request-id'];
+    const header =
+      req.headers['x-correlation-id'] ?? req.headers['x-request-id'];
     const candidate = Array.isArray(header) ? header[0] : header;
     const correlationId =
       typeof candidate === 'string' && CORRELATION_ID_PATTERN.test(candidate)

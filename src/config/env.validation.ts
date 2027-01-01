@@ -88,9 +88,9 @@ export function validateEnvironment(
     const details = errors
       .map(
         (error) =>
-          `${error.property}: ${Object.values(
-            error.constraints ?? {},
-          ).join(', ')}`,
+          `${error.property}: ${Object.values(error.constraints ?? {}).join(
+            ', ',
+          )}`,
       )
       .join('; ');
     throw new Error(`Invalid environment configuration: ${details}`);

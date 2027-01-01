@@ -4,20 +4,18 @@ import { MigrationInterface, QueryRunner } from 'typeorm';
  * Enforce valid request statuses and bound failureReason at the database
  * level. SQLite requires recreating the table to add check constraints.
  */
-export class ConstrainRequestStatusAndFailureReason1735689600003
-  implements MigrationInterface
-{
+export class ConstrainRequestStatusAndFailureReason1735689600003 implements MigrationInterface {
   name = 'ConstrainRequestStatusAndFailureReason1735689600003';
 
   private async hasConstraint(
     queryRunner: QueryRunner,
     constraintName: string,
   ): Promise<boolean> {
-    const rows = await queryRunner.query(
+    const rows = (await queryRunner.query(
       `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'time_off_request'`,
-    );
-    const sql = rows?.[0]?.sql ?? '';
-    return sql.includes(constraintName);
+    )) as Array<{ sql?: unknown }>;
+    const sql = rows[0]?.sql;
+    return typeof sql === 'string' && sql.includes(constraintName);
   }
 
   public async up(queryRunner: QueryRunner): Promise<void> {
@@ -81,7 +79,9 @@ export class ConstrainRequestStatusAndFailureReason1735689600003
   }
 
   public async down(queryRunner: QueryRunner): Promise<void> {
-    if (!(await this.hasConstraint(queryRunner, 'CHK_time_off_request_status'))) {
+    if (
+      !(await this.hasConstraint(queryRunner, 'CHK_time_off_request_status'))
+    ) {
       return;
     }
 
