@@ -21,6 +21,7 @@ import { Throttle } from '@nestjs/throttler';
 import { TimeOffService } from './time-off.service';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { BatchSyncDto } from './dto/batch-sync.dto';
+import { safeId } from './dto/safe-id.pipe';
 import { AuthGuard } from './auth/auth.guard';
 import { RolesGuard } from './auth/roles.guard';
 import { Public, Roles } from './auth/auth.decorators';
@@ -68,7 +69,7 @@ export class TimeOffController {
   @Get('employees/:id/balances')
   async getBalances(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', safeId('id')) id: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
   ) {
@@ -84,7 +85,7 @@ export class TimeOffController {
   @Post('employees/:id/requests')
   async createRequest(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', safeId('id')) id: string,
     @Body() dto: CreateRequestDto,
     @Headers('idempotency-key') idempotencyKey?: string,
   ) {
@@ -101,7 +102,7 @@ export class TimeOffController {
   @Get('employees/:id/requests')
   async getRequests(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
+    @Param('id', safeId('id')) id: string,
     @Query('limit') limit?: string,
     @Query('offset') offset?: string,
   ) {
@@ -117,8 +118,8 @@ export class TimeOffController {
   @Delete('employees/:id/requests/:requestId')
   async cancel(
     @Req() req: AuthenticatedRequest,
-    @Param('id') id: string,
-    @Param('requestId') requestId: string,
+    @Param('id', safeId('id')) id: string,
+    @Param('requestId', safeId('requestId')) requestId: string,
   ) {
     this.assertEmployeeOwnership(req, id);
     return await this.timeOffService.cancelRequest(requestId, id);
@@ -127,21 +128,21 @@ export class TimeOffController {
   @Patch('requests/:id/approve')
   @Roles('manager', 'admin')
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
-  async approve(@Param('id') id: string) {
+  async approve(@Param('id', safeId('id')) id: string) {
     return await this.timeOffService.approveRequest(id);
   }
 
   @Patch('requests/:id/reject')
   @Roles('manager', 'admin')
-  async reject(@Param('id') id: string) {
+  async reject(@Param('id', safeId('id')) id: string) {
     return await this.timeOffService.rejectRequest(id);
   }
 
   @Post('sync/employees/:id/locations/:locationId')
   @Roles('admin')
   async triggerManualSync(
-    @Param('id') id: string,
-    @Param('locationId') locationId: string,
+    @Param('id', safeId('id')) id: string,
+    @Param('locationId', safeId('locationId')) locationId: string,
   ) {
     return await this.timeOffService.manualSync(id, locationId);
   }
