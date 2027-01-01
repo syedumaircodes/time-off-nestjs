@@ -7,6 +7,9 @@ import { LeaveBalance } from './entities/leave-balance.entity';
 import { TimeOffRequest } from './entities/time-off-request.entity';
 import { SyncLog } from './entities/sync-log.entity';
 
+// Database configuration
+import { buildTypeOrmOptions } from './database/database.config';
+
 // Service & Controller
 import { TimeOffService } from './time-off.service';
 import { TimeOffController } from './time-off.controller';
@@ -15,12 +18,10 @@ import { RolesGuard } from './auth/roles.guard';
 
 @Module({
   imports: [
-    // 1. Database Connection Configuration
-    TypeOrmModule.forRoot({
-      type: 'better-sqlite3',
-      database: 'database.sqlite',
-      entities: [LeaveBalance, TimeOffRequest, SyncLog],
-      synchronize: true, // Auto-creates tables based on entities
+    // 1. Database Connection Configuration (resolved at module init so
+    // environment variables such as DATABASE_PATH are honored at runtime).
+    TypeOrmModule.forRootAsync({
+      useFactory: () => buildTypeOrmOptions(),
     }),
 
     // 2. Register Repositories for Injection in TimeOffService

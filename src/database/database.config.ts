@@ -1,0 +1,52 @@
+import { TypeOrmModuleOptions } from '@nestjs/typeorm';
+import * as fs from 'fs';
+import * as path from 'path';
+import { LeaveBalance } from '../entities/leave-balance.entity';
+import { TimeOffRequest } from '../entities/time-off-request.entity';
+import { SyncLog } from '../entities/sync-log.entity';
+import { InitialSchema1735689600000 } from '../migrations/1735689600000-InitialSchema';
+
+/**
+ * Resolve the SQLite database location.
+ *
+ * - ":memory:" is passed through for ephemeral/test databases.
+ * - DATABASE_PATH may be absolute or relative; relative paths are resolved
+ *   against the project root (not the process CWD) so behavior is stable.
+ * - The default lives at the project root rather than depending on CWD.
+ */
+export function resolveDatabasePath(): string {
+  const projectRoot = path.resolve(__dirname, '..', '..');
+  const configured = process.env.DATABASE_PATH?.trim();
+  if (configured === ':memory:') {
+    return configured;
+  }
+  if (configured) {
+    return path.isAbsolute(configured)
+      ? configured
+      : path.resolve(projectRoot, configured);
+  }
+  return path.resolve(projectRoot, 'database.sqlite');
+}
+
+export function buildTypeOrmOptions(): TypeOrmModuleOptions {
+  const database = resolveDatabasePath();
+  const isDevelopment = process.env.NODE_ENV === 'development';
+  const synchronize =
+    isDevelopment && process.env.DB_SYNCHRONIZE !== 'false';
+
+  if (database !== ':memory:') {
+    fs.mkdirSync(path.dirname(database), { recursive: true });
+  }
+
+  return {
+    type: 'better-sqlite3',
+    database,
+    entities: [LeaveBalance, TimeOffRequest, SyncLog],
+    // Never auto-alter schema outside explicit development mode.
+    synchronize,
+    // Apply versioned migrations everywhere synchronize is disabled
+    // (production, tests, and any environment without NODE_ENV=development).
+    migrations: [InitialSchema1735689600000],
+    migrationsRun: !synchronize,
+  };
+}

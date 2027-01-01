@@ -56,6 +56,11 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   const HCM_MOCK_URL = 'http://localhost:3001';
 
   beforeAll(async () => {
+    // Isolate e2e runs from the real database file: use an ephemeral in-memory
+    // SQLite database so beforeEach cleanup can never touch real data.
+    process.env.DATABASE_PATH = ':memory:';
+    process.env.NODE_ENV = 'test';
+
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
