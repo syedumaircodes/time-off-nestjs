@@ -23,6 +23,21 @@ import * as https from 'https';
 
 const HCM_MAX_ATTEMPTS = 3;
 const HCM_RETRY_BASE_DELAY_MS = 150;
+const OPTIMISTIC_RETRY_BASE_DELAY_MS = 20;
+const OPTIMISTIC_RETRY_MAX_DELAY_MS = 500;
+
+/**
+ * Exponential backoff with jitter for optimistic-lock retries. Jitter spreads
+ * out concurrent retries so they do not collide again in lockstep.
+ */
+function optimisticRetryDelayMs(attempt: number): number {
+  const cap = Math.min(
+    OPTIMISTIC_RETRY_BASE_DELAY_MS * 2 ** Math.max(0, attempt - 1),
+    OPTIMISTIC_RETRY_MAX_DELAY_MS,
+  );
+  const min = cap / 2;
+  return Math.round(min + Math.random() * (cap - min));
+}
 
 class VersionMismatchError extends Error {
   constructor() {
@@ -325,8 +340,10 @@ export class TimeOffService {
             attempt,
             maxRetries,
           });
-          // Wait briefly to allow the other request to finish
-          await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+          // Back off with jitter so concurrent retries do not re-collide.
+          await new Promise((resolve) =>
+            setTimeout(resolve, optimisticRetryDelayMs(attempt)),
+          );
           continue;
         }
         // Another process may have inserted the same idempotency key between
@@ -830,7 +847,9 @@ export class TimeOffService {
             itemCount: balances.length,
             ...serializeError(error),
           });
-          await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
+          await new Promise((resolve) =>
+            setTimeout(resolve, optimisticRetryDelayMs(attempt)),
+          );
           continue;
         }
         const message = error instanceof Error ? error.message : String(error);
