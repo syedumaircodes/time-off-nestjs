@@ -32,6 +32,8 @@ export function resolveDatabasePath(configuredValue?: string): string {
   return path.resolve(projectRoot, 'database.sqlite');
 }
 
+const SQLITE_BUSY_TIMEOUT_MS = 10_000;
+
 export function buildTypeOrmOptions(
   config: ConfigService,
 ): TypeOrmModuleOptions {
@@ -47,6 +49,18 @@ export function buildTypeOrmOptions(
   return {
     type: 'better-sqlite3',
     database,
+    // WAL lets readers proceed while a write transaction is active, and the
+    // busy timeout makes writers wait instead of failing immediately with
+    // SQLITE_BUSY. Keep HCM network calls outside DB transactions so locks are
+    // held only for local reads/writes.
+    enableWAL: true,
+    timeout: SQLITE_BUSY_TIMEOUT_MS,
+    prepareDatabase: (db: {
+      pragma: (statement: string) => unknown;
+    }): void => {
+      db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+      db.pragma('synchronous = NORMAL');
+    },
     entities: [LeaveBalance, TimeOffRequest, SyncLog],
     // Never auto-alter schema outside explicit development mode.
     synchronize,
