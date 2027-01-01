@@ -1,6 +1,7 @@
 import {
   Entity,
   Column,
+  Index,
   PrimaryGeneratedColumn,
   CreateDateColumn,
   UpdateDateColumn,
@@ -20,6 +21,19 @@ export enum RequestStatus {
 }
 
 @Entity()
+@Index('IDX_time_off_request_employee_location_status_created', [
+  'employeeId',
+  'locationId',
+  'status',
+  'createdAt',
+])
+@Index('IDX_time_off_request_employee_created', ['employeeId', 'createdAt'])
+@Index('IDX_time_off_request_status_filed_retry_created', [
+  'status',
+  'hcmFiled',
+  'nextRetryAt',
+  'createdAt',
+])
 export class TimeOffRequest {
   @PrimaryGeneratedColumn('uuid')
   id: string;

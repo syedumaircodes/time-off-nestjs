@@ -919,13 +919,42 @@ export class TimeOffService {
     );
   }
 
-  async getEmployeeBalances(employeeId: string) {
-    return this.balanceRepo.find({ where: { employeeId } });
+  private static readonly DEFAULT_PAGE_SIZE = 50;
+  private static readonly MAX_PAGE_SIZE = 200;
+
+  private resolvePagination(limit?: number, offset?: number) {
+    const safeLimit =
+      limit === undefined
+        ? TimeOffService.DEFAULT_PAGE_SIZE
+        : Math.min(
+            Math.max(Math.trunc(limit), 1),
+            TimeOffService.MAX_PAGE_SIZE,
+          );
+    const safeOffset =
+      offset === undefined ? 0 : Math.max(0, Math.trunc(offset));
+    return { take: safeLimit, skip: safeOffset };
   }
-  async getEmployeeRequests(employeeId: string) {
+
+  async getEmployeeBalances(
+    employeeId: string,
+    limit?: number,
+    offset?: number,
+  ) {
+    return this.balanceRepo.find({
+      where: { employeeId },
+      order: { locationId: 'ASC' },
+      ...this.resolvePagination(limit, offset),
+    });
+  }
+  async getEmployeeRequests(
+    employeeId: string,
+    limit?: number,
+    offset?: number,
+  ) {
     return this.requestRepo.find({
       where: { employeeId },
       order: { createdAt: 'DESC' },
+      ...this.resolvePagination(limit, offset),
     });
   }
   async rejectRequest(requestId: string) {

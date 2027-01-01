@@ -8,7 +8,9 @@ import {
   Param,
   Headers,
   Logger,
+  Query,
   Req,
+  BadRequestException,
   UnauthorizedException,
   InternalServerErrorException,
   ForbiddenException,
@@ -38,10 +40,41 @@ export class TimeOffController {
 
   constructor(private readonly timeOffService: TimeOffService) {}
 
+  private parsePagination(limit?: string, offset?: string) {
+    const parse = (
+      value: string | undefined,
+      name: string,
+      min: number,
+    ): number | undefined => {
+      if (value === undefined || value === '') return undefined;
+      const parsed = Number(value);
+      if (!Number.isInteger(parsed) || parsed < min) {
+        throw new BadRequestException(
+          `Query parameter "${name}" must be an integer >= ${min}`,
+        );
+      }
+      return parsed;
+    };
+    return {
+      limit: parse(limit, 'limit', 1),
+      offset: parse(offset, 'offset', 0),
+    };
+  }
+
   @Get('employees/:id/balances')
-  async getBalances(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+  async getBalances(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
     this.assertEmployeeOwnership(req, id);
-    return await this.timeOffService.getEmployeeBalances(id);
+    const page = this.parsePagination(limit, offset);
+    return await this.timeOffService.getEmployeeBalances(
+      id,
+      page.limit,
+      page.offset,
+    );
   }
 
   @Post('employees/:id/requests')
@@ -62,9 +95,19 @@ export class TimeOffController {
   }
 
   @Get('employees/:id/requests')
-  async getRequests(@Req() req: AuthenticatedRequest, @Param('id') id: string) {
+  async getRequests(
+    @Req() req: AuthenticatedRequest,
+    @Param('id') id: string,
+    @Query('limit') limit?: string,
+    @Query('offset') offset?: string,
+  ) {
     this.assertEmployeeOwnership(req, id);
-    return await this.timeOffService.getEmployeeRequests(id);
+    const page = this.parsePagination(limit, offset);
+    return await this.timeOffService.getEmployeeRequests(
+      id,
+      page.limit,
+      page.offset,
+    );
   }
 
   @Delete('employees/:id/requests/:requestId')

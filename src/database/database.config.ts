@@ -5,6 +5,7 @@ import { LeaveBalance } from '../entities/leave-balance.entity';
 import { TimeOffRequest } from '../entities/time-off-request.entity';
 import { SyncLog } from '../entities/sync-log.entity';
 import { InitialSchema1735689600000 } from '../migrations/1735689600000-InitialSchema';
+import { AddRequestIndexes1735689600001 } from '../migrations/1735689600001-AddRequestIndexes';
 
 /**
  * Resolve the SQLite database location.
@@ -46,7 +47,10 @@ export function buildTypeOrmOptions(): TypeOrmModuleOptions {
     synchronize,
     // Apply versioned migrations everywhere synchronize is disabled
     // (production, tests, and any environment without NODE_ENV=development).
-    migrations: [InitialSchema1735689600000],
+    migrations: [
+      InitialSchema1735689600000,
+      AddRequestIndexes1735689600001,
+    ],
     migrationsRun: !synchronize,
   };
 }
