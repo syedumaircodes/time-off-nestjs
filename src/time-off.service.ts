@@ -8,7 +8,7 @@ import {
   ForbiddenException,
 } from '@nestjs/common';
 import { InjectRepository } from '@nestjs/typeorm';
-import { DataSource, EntityManager, Repository } from 'typeorm';
+import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { LeaveBalance } from './entities/leave-balance.entity';
 import {
   TimeOffRequest,
@@ -493,135 +493,216 @@ export class TimeOffService {
     }
   }
 
+  private balanceKey(employeeId: string, locationId: string): string {
+    return `${employeeId}\u0000${locationId}`;
+  }
+
   /**
-   * TRD 4.5 & 7.3: Selective Failure Logic
+   * TRD 4.5 & 7.3: Selective Failure Logic (batched).
+   *
+   * Fetches all affected balances and PENDING requests in bulk, applies all
+   * balance/request updates inside a single transaction, and writes sync logs
+   * in one batch instead of doing per-item/per-request round trips.
    */
-  private async syncSingleBalance(item: {
-    employeeId: string;
-    locationId: string;
-    balance: number;
-  }) {
+  async syncBatchBalances(
+    balances: { employeeId: string; locationId: string; balance: number }[],
+  ) {
+    if (balances.length === 0) return;
+
+    // Collapse duplicate employee/location pairs to the last occurrence.
+    const latestByKey = new Map<
+      string,
+      { employeeId: string; locationId: string; balance: number }
+    >();
+    for (const item of balances) {
+      latestByKey.set(this.balanceKey(item.employeeId, item.locationId), item);
+    }
+    const items = [...latestByKey.values()];
+    const employeeIds = [...new Set(items.map((i) => i.employeeId))];
+    const locationIds = [...new Set(items.map((i) => i.locationId))];
+
     const maxAttempts = 5;
     let attempt = 0;
 
     while (attempt < maxAttempts) {
       try {
-        return await this.runExclusive(() =>
+        await this.runExclusive(() =>
           this.dataSource.transaction(async (manager) => {
             const balanceRepo = manager.getRepository(LeaveBalance);
             const requestRepo = manager.getRepository(TimeOffRequest);
-            const available = Math.max(0, item.balance);
 
-            let local = await balanceRepo.findOne({
+            // Bulk fetch existing balances for all requested pairs.
+            const existingBalances = await balanceRepo.find({
               where: {
-                employeeId: item.employeeId,
-                locationId: item.locationId,
+                employeeId: In(employeeIds),
+                locationId: In(locationIds),
               },
             });
+            const balanceByKey = new Map(
+              existingBalances.map((b) => [
+                this.balanceKey(b.employeeId, b.locationId),
+                b,
+              ]),
+            );
 
-            let isNew = false;
-            if (!local) {
-              isNew = true;
-              local = await balanceRepo.save(
-                balanceRepo.create({
-                  employeeId: item.employeeId,
-                  locationId: item.locationId,
-                  availableDays: available,
-                  reservedDays: 0,
-                }),
-              );
-            }
-
-            // TRD 4.5: Selective Fail. Check requests one-by-one.
-            const pendings = await requestRepo.find({
+            // Bulk fetch all PENDING requests for the affected pairs.
+            const pendingRequests = await requestRepo.find({
               where: {
-                employeeId: item.employeeId,
-                locationId: item.locationId,
+                employeeId: In(employeeIds),
+                locationId: In(locationIds),
                 status: RequestStatus.PENDING,
               },
               order: { createdAt: 'ASC' }, // Oldest requests get priority
             });
+            const pendingsByKey = new Map<string, TimeOffRequest[]>();
+            for (const req of pendingRequests) {
+              const key = this.balanceKey(req.employeeId, req.locationId);
+              if (!latestByKey.has(key)) continue;
+              const list = pendingsByKey.get(key);
+              if (list) list.push(req);
+              else pendingsByKey.set(key, [req]);
+            }
 
-            let trackedAvailable = available;
-            let reservedDays = local.reservedDays;
-            for (const req of pendings) {
-              if (req.daysRequested <= trackedAvailable) {
-                // This request still fits in the new balance
-                trackedAvailable -= req.daysRequested;
-              } else {
-                // This request breaches the new balance - FAIL IT. Use a
-                // conditional update so a concurrent state change is not
-                // overwritten by a stale entity save.
-                const result = await requestRepo.update(
-                  { id: req.id, status: RequestStatus.PENDING },
-                  {
-                    status: RequestStatus.FAILED,
-                    failureReason: 'BALANCE_REDUCED_BY_HCM',
-                  },
+            // Insert any missing balances in one batch.
+            const newBalances = items
+              .filter(
+                (item) =>
+                  !balanceByKey.has(
+                    this.balanceKey(item.employeeId, item.locationId),
+                  ),
+              )
+              .map((item) =>
+                balanceRepo.create({
+                  employeeId: item.employeeId,
+                  locationId: item.locationId,
+                  availableDays: Math.max(0, item.balance),
+                  reservedDays: 0,
+                }),
+              );
+            if (newBalances.length > 0) {
+              const saved = await balanceRepo.save(newBalances);
+              for (const balance of saved) {
+                balanceByKey.set(
+                  this.balanceKey(balance.employeeId, balance.locationId),
+                  balance,
                 );
-                if (result.affected) {
-                  reservedDays = Math.max(
-                    0,
-                    reservedDays - req.daysRequested,
-                  );
-                }
-                // trackedAvailable doesn't change because this request is no
-                // longer reserved
               }
             }
 
-            // Single versioned balance write after the loop, never inside it.
-            if (!isNew) {
-              await this.updateBalanceVersioned(manager, local, {
-                availableDays: available,
+            // Evaluate selective failures per pair without writing yet.
+            const states = items.map((item) => {
+              const key = this.balanceKey(item.employeeId, item.locationId);
+              const balance = balanceByKey.get(key);
+              const pendings = pendingsByKey.get(key) ?? [];
+              const available = Math.max(0, item.balance);
+              let trackedAvailable = available;
+              const failed: TimeOffRequest[] = [];
+              for (const req of pendings) {
+                if (req.daysRequested <= trackedAvailable) {
+                  trackedAvailable -= req.daysRequested;
+                } else {
+                  failed.push(req);
+                }
+              }
+              return { item, balance, available, failed };
+            });
+
+            const allFailedIds = [
+              ...new Set(states.flatMap((s) => s.failed.map((r) => r.id))),
+            ];
+
+            // Batch fail all breaching requests in one conditional update.
+            let appliedFailedIds = new Set<string>();
+            if (allFailedIds.length > 0) {
+              const result = await requestRepo.update(
+                {
+                  id: In(allFailedIds),
+                  status: RequestStatus.PENDING,
+                },
+                {
+                  status: RequestStatus.FAILED,
+                  failureReason: 'BALANCE_REDUCED_BY_HCM',
+                },
+              );
+              if (result.affected === allFailedIds.length) {
+                appliedFailedIds = new Set(allFailedIds);
+              } else {
+                // Some rows changed concurrently; resolve which rows this
+                // update actually transitioned.
+                const transitioned = await requestRepo.find({
+                  where: {
+                    id: In(allFailedIds),
+                    status: RequestStatus.FAILED,
+                    failureReason: 'BALANCE_REDUCED_BY_HCM',
+                  },
+                  select: { id: true },
+                });
+                appliedFailedIds = new Set(transitioned.map((r) => r.id));
+              }
+            }
+
+            // One versioned balance write per affected balance (never per
+            // failed request).
+            for (const state of states) {
+              if (!state.balance) continue;
+              const releasedDays = state.failed
+                .filter((r) => appliedFailedIds.has(r.id))
+                .reduce((sum, r) => sum + r.daysRequested, 0);
+              const reservedDays = Math.max(
+                0,
+                state.balance.reservedDays - releasedDays,
+              );
+              await this.updateBalanceVersioned(manager, state.balance, {
+                availableDays: state.available,
                 reservedDays,
               });
             }
           }),
         );
+
+        // One batched sync-log write after the transaction commits.
+        await this.syncLogRepo.save(
+          balances.map((item) =>
+            this.syncLogRepo.create({
+              syncType: 'BATCH',
+              employeeId: item.employeeId,
+              status: 'SUCCESS',
+              details: `locationId=${item.locationId}; balance=${Math.max(
+                0,
+                item.balance,
+              )}`,
+            }),
+          ),
+        );
+        return;
       } catch (error) {
-        if (error instanceof VersionMismatchError && attempt < maxAttempts - 1) {
+        if (
+          (error instanceof VersionMismatchError ||
+            this.isUniqueConstraintError(error)) &&
+          attempt < maxAttempts - 1
+        ) {
           attempt++;
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
         }
-        throw error;
-      }
-    }
-    throw new ConflictException('High contention while syncing balance.');
-  }
-
-  async syncBatchBalances(
-    balances: { employeeId: string; locationId: string; balance: number }[],
-  ) {
-    for (const item of balances) {
-      try {
-        await this.syncSingleBalance(item);
-        await this.syncLogRepo.save(
-          this.syncLogRepo.create({
-            syncType: 'BATCH',
-            employeeId: item.employeeId,
-            status: 'SUCCESS',
-            details: `locationId=${item.locationId}; balance=${Math.max(
-              0,
-              item.balance,
-            )}`,
-          }),
-        );
-      } catch (error) {
         const message =
           error instanceof Error ? error.message : String(error);
-        this.logger.error(
-          `Batch sync failed for ${item.employeeId}/${item.locationId}: ${message}`,
-        );
+        for (const item of balances) {
+          this.logger.error(
+            `Batch sync failed for ${item.employeeId}/${item.locationId}: ${message}`,
+          );
+        }
         await this.syncLogRepo.save(
-          this.syncLogRepo.create({
-            syncType: 'BATCH',
-            employeeId: item.employeeId,
-            status: 'FAILURE',
-            details: `locationId=${item.locationId}; error=${message}`,
-          }),
+          balances.map((item) =>
+            this.syncLogRepo.create({
+              syncType: 'BATCH',
+              employeeId: item.employeeId,
+              status: 'FAILURE',
+              details: `locationId=${item.locationId}; error=${message}`,
+            }),
+          ),
         );
+        return;
       }
     }
   }
