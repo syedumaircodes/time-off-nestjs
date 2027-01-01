@@ -301,7 +301,7 @@ export class TimeOffService {
 
   /**
    * Atomically claim a PENDING request so only one approval can proceed.
-   * Concurrent callers receive a 400 because the request is no longer PENDING.
+   * Missing requests return 404; requests in any other state return 409.
    */
   private async claimPendingRequest(requestId: string) {
     return this.runExclusive(() =>
@@ -312,8 +312,14 @@ export class TimeOffService {
           { status: RequestStatus.PROCESSING },
         );
         if (!result.affected) {
-          throw new BadRequestException(
-            'Request is no longer pending or does not exist',
+          const existing = await requestRepo.findOne({
+            where: { id: requestId },
+          });
+          if (!existing) {
+            throw new NotFoundException('Request not found');
+          }
+          throw new ConflictException(
+            `Request is not pending (current status: ${existing.status})`,
           );
         }
         return await requestRepo.findOneOrFail({ where: { id: requestId } });
@@ -1038,17 +1044,51 @@ export class TimeOffService {
       ...this.resolvePagination(limit, offset),
     });
   }
-  async rejectRequest(requestId: string) {
+  /**
+   * Atomically transition a PENDING request to a terminal status and release
+   * its reserved days in the same transaction. Returns 404 when missing and
+   * 409 when the request is no longer PENDING.
+   */
+  private async transitionPendingRequest(
+    requestId: string,
+    targetStatus: RequestStatus.REJECTED | RequestStatus.CANCELLED,
+    requiredEmployeeId?: string,
+  ) {
     return this.runExclusive(() =>
       this.dataSource.transaction(async (manager) => {
         const requestRepo = manager.getRepository(TimeOffRequest);
         const balanceRepo = manager.getRepository(LeaveBalance);
 
+        const existing = await requestRepo.findOne({
+          where: { id: requestId },
+        });
+        if (!existing) {
+          throw new NotFoundException('Request not found');
+        }
+        if (
+          requiredEmployeeId !== undefined &&
+          existing.employeeId !== requiredEmployeeId
+        ) {
+          throw new ForbiddenException(
+            'You can only cancel your own requests',
+          );
+        }
+
         const result = await requestRepo.update(
           { id: requestId, status: RequestStatus.PENDING },
-          { status: RequestStatus.REJECTED },
+          { status: targetStatus },
         );
-        if (!result.affected) return;
+        if (!result.affected) {
+          const current = await requestRepo.findOne({
+            where: { id: requestId },
+          });
+          if (!current) {
+            throw new NotFoundException('Request not found');
+          }
+          throw new ConflictException(
+            `Request is not pending (current status: ${current.status})`,
+          );
+        }
 
         const req = await requestRepo.findOneOrFail({
           where: { id: requestId },
@@ -1065,16 +1105,15 @@ export class TimeOffService {
       }),
     );
   }
+
+  async rejectRequest(requestId: string) {
+    return this.transitionPendingRequest(requestId, RequestStatus.REJECTED);
+  }
   async cancelRequest(requestId: string, employeeId: string) {
-    const request = await this.requestRepo.findOne({
-      where: { id: requestId },
-    });
-    if (!request) {
-      throw new NotFoundException('Request not found');
-    }
-    if (request.employeeId !== employeeId) {
-      throw new ForbiddenException('You can only cancel your own requests');
-    }
-    return this.rejectRequest(requestId);
+    return this.transitionPendingRequest(
+      requestId,
+      RequestStatus.CANCELLED,
+      employeeId,
+    );
   }
 }
