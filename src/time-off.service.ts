@@ -589,7 +589,15 @@ export class TimeOffService {
   async syncBatchBalances(
     balances: { employeeId: string; locationId: string; balance: number }[],
   ) {
-    if (balances.length === 0) return;
+    await this.syncBalances(balances, 'BATCH');
+  }
+
+  private async syncBalances(
+    balances: { employeeId: string; locationId: string; balance: number }[],
+    syncType: 'BATCH' | 'REALTIME',
+    options: { throwOnError?: boolean; touchLastSyncedAt?: boolean } = {},
+  ): Promise<LeaveBalance[]> {
+    if (balances.length === 0) return [];
 
     // Collapse duplicate employee/location pairs to the last occurrence.
     const latestByKey = new Map<
@@ -608,7 +616,7 @@ export class TimeOffService {
 
     while (attempt < maxAttempts) {
       try {
-        await this.runExclusive(() =>
+        const updatedBalances = await this.runExclusive(() =>
           this.dataSource.transaction(async (manager) => {
             const balanceRepo = manager.getRepository(LeaveBalance);
             const requestRepo = manager.getRepository(TimeOffRequest);
@@ -725,6 +733,7 @@ export class TimeOffService {
 
             // One versioned balance write per affected balance (never per
             // failed request).
+            const updatedBalances: LeaveBalance[] = [];
             for (const state of states) {
               if (!state.balance) continue;
               const releasedDays = state.failed
@@ -734,11 +743,20 @@ export class TimeOffService {
                 0,
                 state.balance.reservedDays - releasedDays,
               );
-              await this.updateBalanceVersioned(manager, state.balance, {
-                availableDays: state.available,
-                reservedDays,
-              });
+              const updated = await this.updateBalanceVersioned(
+                manager,
+                state.balance,
+                {
+                  availableDays: state.available,
+                  reservedDays,
+                  ...(options.touchLastSyncedAt
+                    ? { lastSyncedAt: new Date() }
+                    : {}),
+                },
+              );
+              updatedBalances.push(updated);
             }
+            return updatedBalances;
           }),
         );
 
@@ -746,7 +764,7 @@ export class TimeOffService {
         await this.syncLogRepo.save(
           balances.map((item) =>
             this.syncLogRepo.create({
-              syncType: 'BATCH',
+              syncType,
               employeeId: item.employeeId,
               status: 'SUCCESS',
               details: `locationId=${item.locationId}; balance=${Math.max(
@@ -756,7 +774,7 @@ export class TimeOffService {
             }),
           ),
         );
-        return;
+        return updatedBalances;
       } catch (error) {
         if (
           (error instanceof VersionMismatchError ||
@@ -764,7 +782,8 @@ export class TimeOffService {
           attempt < maxAttempts - 1
         ) {
           attempt++;
-          logStructured('warn', 'batch_sync_conflict_retry', {
+          logStructured('warn', 'balance_sync_conflict_retry', {
+            syncType,
             attempt,
             maxAttempts,
             itemCount: balances.length,
@@ -776,7 +795,8 @@ export class TimeOffService {
         const message =
           error instanceof Error ? error.message : String(error);
         for (const item of balances) {
-          logStructured('error', 'batch_sync_failed', {
+          logStructured('error', 'balance_sync_failed', {
+            syncType,
             employeeId: item.employeeId,
             locationId: item.locationId,
             attempt,
@@ -787,16 +807,23 @@ export class TimeOffService {
         await this.syncLogRepo.save(
           balances.map((item) =>
             this.syncLogRepo.create({
-              syncType: 'BATCH',
+              syncType,
               employeeId: item.employeeId,
               status: 'FAILURE',
-              details: `locationId=${item.locationId}; error=${message}`,
+              details: `locationId=${item.locationId}; error=${message}`.slice(
+                0,
+                500,
+              ),
             }),
           ),
         );
-        return;
+        if (options.throwOnError) {
+          throw error;
+        }
+        return [];
       }
     }
+    return [];
   }
 
   private hcmRetryDelayMs(retryCount: number): number {
@@ -1117,44 +1144,56 @@ export class TimeOffService {
   }
 
   async manualSync(employeeId: string, locationId: string) {
-    const res = await this.withHcmRetry(
-      () => this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
-      { operation: 'manual_sync_balance', employeeId, locationId },
-    );
-    const hcmBalance = Number(res.data?.balance);
-    if (
-      !Number.isFinite(hcmBalance) ||
-      hcmBalance < 0 ||
-      !Number.isInteger(hcmBalance * 2)
-    ) {
-      throw new BadGatewayException('HCM returned an invalid balance');
+    let hcmBalance: number;
+    try {
+      const res = await this.withHcmRetry(
+        () => this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
+        { operation: 'manual_sync_balance', employeeId, locationId },
+      );
+      hcmBalance = Number(res.data?.balance);
+      if (
+        !Number.isFinite(hcmBalance) ||
+        hcmBalance < 0 ||
+        !Number.isInteger(hcmBalance * 2)
+      ) {
+        throw new BadGatewayException('HCM returned an invalid balance');
+      }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      logStructured('error', 'manual_sync_hcm_failed', {
+        employeeId,
+        locationId,
+        ...serializeError(error),
+      });
+      try {
+        await this.syncLogRepo.save(
+          this.syncLogRepo.create({
+            syncType: 'REALTIME',
+            employeeId,
+            status: 'FAILURE',
+            details: `locationId=${locationId}; error=${message}`.slice(
+              0,
+              500,
+            ),
+          }),
+        );
+      } catch (logError) {
+        logStructured('error', 'manual_sync_failure_log_write_failed', {
+          employeeId,
+          locationId,
+          ...serializeError(logError),
+        });
+      }
+      if (error instanceof BadGatewayException) throw error;
+      throw new BadGatewayException('HCM balance check failed');
     }
-    const available = Math.max(0, hcmBalance);
 
-    return this.runExclusive(() =>
-      this.dataSource.transaction(async (manager) => {
-        const balanceRepo = manager.getRepository(LeaveBalance);
-        let balance = await balanceRepo.findOne({
-          where: { employeeId, locationId },
-        });
-        if (!balance) {
-          return await balanceRepo.save(
-            balanceRepo.create({
-              employeeId,
-              locationId,
-              availableDays: available,
-              reservedDays: 0,
-              lastSyncedAt: new Date(),
-            }),
-          );
-        }
-        return await this.updateBalanceVersioned(manager, balance, {
-          availableDays: available,
-          reservedDays: Math.min(balance.reservedDays, available),
-          lastSyncedAt: new Date(),
-        });
-      }),
+    const updated = await this.syncBalances(
+      [{ employeeId, locationId, balance: Math.max(0, hcmBalance) }],
+      'REALTIME',
+      { throwOnError: true, touchLastSyncedAt: true },
     );
+    return updated[0];
   }
 
   private static readonly DEFAULT_PAGE_SIZE = 50;

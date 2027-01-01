@@ -181,6 +181,107 @@ describe('TimeOffService', () => {
     expect(balance.reservedDays).toBe(0);
   });
 
+  it('manual sync fails pending requests that breach the updated balance', async () => {
+    await seedBalance(10);
+    const pending = await requestRepo.save(
+      requestRepo.create({
+        employeeId,
+        locationId,
+        daysRequested: 2,
+        status: RequestStatus.PENDING,
+      }),
+    );
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    balance.reservedDays = 2;
+    await balanceRepo.save(balance);
+
+    const client = (service as any).hcmClient;
+    jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 1 } });
+
+    const synced = await service.manualSync(employeeId, locationId);
+
+    expect(synced.availableDays).toBe(1);
+    expect(synced.reservedDays).toBe(0);
+    expect(synced.lastSyncedAt).toBeInstanceOf(Date);
+
+    const stored = await requestRepo.findOneByOrFail({ id: pending.id });
+    expect(stored.status).toBe(RequestStatus.FAILED);
+    expect(stored.failureReason).toBe('BALANCE_REDUCED_BY_HCM');
+
+    const logs = await dataSource.getRepository(SyncLog).find();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].syncType).toBe('REALTIME');
+    expect(logs[0].status).toBe('SUCCESS');
+    expect(logs[0].employeeId).toBe(employeeId);
+  });
+
+  it('manual sync keeps pending requests that still fit the updated balance', async () => {
+    await seedBalance(10);
+    const pending = await requestRepo.save(
+      requestRepo.create({
+        employeeId,
+        locationId,
+        daysRequested: 2,
+        status: RequestStatus.PENDING,
+      }),
+    );
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    balance.reservedDays = 2;
+    await balanceRepo.save(balance);
+
+    const client = (service as any).hcmClient;
+    jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 5 } });
+
+    const synced = await service.manualSync(employeeId, locationId);
+
+    expect(synced.availableDays).toBe(5);
+    expect(synced.reservedDays).toBe(2);
+    expect(synced.lastSyncedAt).toBeInstanceOf(Date);
+    const stored = await requestRepo.findOneByOrFail({ id: pending.id });
+    expect(stored.status).toBe(RequestStatus.PENDING);
+  });
+
+  it('manual sync maps HCM failures to BadGateway and records a REALTIME failure log', async () => {
+    await seedBalance(10);
+    const client = (service as any).hcmClient;
+    const getSpy = jest
+      .spyOn(client, 'get')
+      .mockRejectedValue(hcmError(400));
+
+    await expect(
+      service.manualSync(employeeId, locationId),
+    ).rejects.toBeInstanceOf(BadGatewayException);
+
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(10);
+
+    const logs = await dataSource.getRepository(SyncLog).find();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].syncType).toBe('REALTIME');
+    expect(logs[0].status).toBe('FAILURE');
+    expect(logs[0].details).toContain(`locationId=${locationId}`);
+    expect(logs[0].details).toContain('HCM error 400');
+  });
+
+  it('manual sync rejects invalid HCM balance payloads and logs the failure', async () => {
+    await seedBalance(10);
+    const client = (service as any).hcmClient;
+    jest
+      .spyOn(client, 'get')
+      .mockResolvedValueOnce({ data: { balance: 1.25 } });
+
+    await expect(
+      service.manualSync(employeeId, locationId),
+    ).rejects.toBeInstanceOf(BadGatewayException);
+
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(10);
+    const logs = await dataSource.getRepository(SyncLog).find();
+    expect(logs).toHaveLength(1);
+    expect(logs[0].status).toBe('FAILURE');
+  });
+
   it('records a retryable failure when the cron cannot file to HCM', async () => {
     await balanceRepo.save(
       balanceRepo.create({
