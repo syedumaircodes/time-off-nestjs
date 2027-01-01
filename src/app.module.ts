@@ -17,6 +17,7 @@ import { buildTypeOrmOptions } from './database/database.config';
 // Service & Controller
 import { TimeOffService } from './time-off.service';
 import { TimeOffController } from './time-off.controller';
+import { WebhookNonceStore } from './webhook-nonce.store';
 import { HealthController } from './health.controller';
 import { CorrelationMiddleware } from './observability/correlation.middleware';
 import { AuthGuard } from './auth/auth.guard';
@@ -54,6 +55,7 @@ import { RolesGuard } from './auth/roles.guard';
   controllers: [TimeOffController, HealthController],
   providers: [
     TimeOffService,
+    WebhookNonceStore,
     AuthGuard,
     RolesGuard,
     {

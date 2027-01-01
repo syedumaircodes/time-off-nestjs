@@ -19,6 +19,7 @@ import {
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
 import { TimeOffService } from './time-off.service';
+import { WebhookNonceStore } from './webhook-nonce.store';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { BatchSyncDto } from './dto/batch-sync.dto';
 import { safeId } from './dto/safe-id.pipe';
@@ -37,12 +38,10 @@ export class TimeOffController {
   // Maximum allowed clock skew / replay window for webhook timestamps (5 min).
   private static readonly WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000;
 
-  // Verified nonces -> expiry timestamp (ms). Prevents replay within the window.
-  private readonly usedNonces = new Map<string, number>();
-
   constructor(
     private readonly timeOffService: TimeOffService,
     private readonly config: ConfigService,
+    private readonly webhookNonces: WebhookNonceStore,
   ) {}
 
   private parsePagination(limit?: string, offset?: string) {
@@ -158,7 +157,7 @@ export class TimeOffController {
     @Headers('x-hcm-timestamp') timestamp: string | undefined,
     @Headers('x-hcm-nonce') nonce: string | undefined,
   ) {
-    this.verifyWebhookSignature(req, signature, timestamp, nonce);
+    await this.verifyWebhookSignature(req, signature, timestamp, nonce);
 
     await this.timeOffService.syncBatchBalances(dto.balances);
     return { status: 'success', updated: dto.balances.length };
@@ -193,12 +192,12 @@ export class TimeOffController {
    *   x-hcm-timestamp : Unix epoch (seconds or milliseconds)
    *   x-hcm-nonce     : unique value per request
    */
-  private verifyWebhookSignature(
+  private async verifyWebhookSignature(
     req: RawBodyRequest<Request>,
     signature: string | undefined,
     timestamp: string | undefined,
     nonce: string | undefined,
-  ): void {
+  ): Promise<void> {
     if (!signature || !timestamp || !nonce) {
       logStructured('warn', 'webhook_rejected', {
         reason: 'missing_authentication_headers',
@@ -263,16 +262,19 @@ export class TimeOffController {
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
-    // Replay protection: purge expired nonces, then reject duplicates.
-    for (const [key, expiresAt] of this.usedNonces) {
-      if (expiresAt <= now) this.usedNonces.delete(key);
-    }
-    if (this.usedNonces.has(nonce)) {
+    // Replay protection against a shared store: forget nonces whose replay
+    // window has closed, then reject duplicates already claimed by any
+    // instance (or before a restart) within the window.
+    await this.webhookNonces.sweepExpired(now);
+    const claimed = await this.webhookNonces.claim(
+      nonce,
+      now + TimeOffController.WEBHOOK_MAX_SKEW_MS,
+    );
+    if (!claimed) {
       logStructured('warn', 'webhook_rejected', {
         reason: 'replayed_nonce',
       });
       throw new UnauthorizedException('Replayed webhook request');
     }
-    this.usedNonces.set(nonce, now + TimeOffController.WEBHOOK_MAX_SKEW_MS);
   }
 }

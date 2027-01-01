@@ -1,3 +1,4 @@
+import { describe, it, expect } from 'bun:test';
 import { plainToInstance } from 'class-transformer';
 import { validate } from 'class-validator';
 import { BatchSyncDto } from './batch-sync.dto';

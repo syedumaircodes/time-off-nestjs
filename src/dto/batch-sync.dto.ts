@@ -3,7 +3,6 @@ import {
   ArrayMaxSize,
   ArrayMinSize,
   IsArray,
-  IsDivisibleBy,
   IsNotEmpty,
   IsNumber,
   IsString,
@@ -12,6 +11,7 @@ import {
   Min,
   ValidateNested,
 } from 'class-validator';
+import { IsHalfDayIncrement } from './is-half-day-increment.decorator';
 
 export class BalanceItem {
   @IsString()
@@ -27,7 +27,7 @@ export class BalanceItem {
   @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0)
   @Max(36500)
-  @IsDivisibleBy(0.5) // Whole days or half-day increments only
+  @IsHalfDayIncrement() // Whole days or half-day increments only
   balance: number;
 }
 

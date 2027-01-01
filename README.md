@@ -18,7 +18,7 @@ The central challenge is distributed consistency — the HCM is the source of tr
 | Database    | SQLite + TypeORM                                  |
 | Concurrency | Manual Optimistic Locking (Atomic Update Pattern) |
 | Resilience  | @nestjs/schedule (Cron recovery)                  |
-| Testing     | Jest + Supertest                                  |
+| Testing     | bun test + Supertest                              |
 
 ## Key Architectural Decisions
 
@@ -170,7 +170,8 @@ The test suite is structured in four layers as specified in the TRD. Every layer
 ### Run the Test Suite
 
 ```bash
-npm run test:e2e
+bun test src          # unit tests
+bun run test:e2e      # end-to-end tests (starts the HCM mock automatically)
 ```
 
 ---

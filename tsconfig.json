@@ -14,7 +14,7 @@
     "sourceMap": true,
     "outDir": "./dist",
     "rootDir": ".",
-    "types": ["node", "jest"],
+    "types": ["node", "bun"],
     "incremental": true,
     "skipLibCheck": true,
     "strict": false,

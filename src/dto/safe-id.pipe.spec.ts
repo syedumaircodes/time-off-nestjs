@@ -1,3 +1,4 @@
+import { describe, it, expect } from 'bun:test';
 import { safeId } from './safe-id.pipe';
 
 describe('safeId pipe', () => {

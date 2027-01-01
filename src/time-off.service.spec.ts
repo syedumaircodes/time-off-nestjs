@@ -1,4 +1,5 @@
 import 'reflect-metadata';
+import { describe, it, expect, beforeEach, afterEach, spyOn } from 'bun:test';
 import { BadGatewayException, BadRequestException } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import type { AxiosInstance } from 'axios';
@@ -153,14 +154,13 @@ describe('TimeOffService', () => {
     await seedBalance(10);
     const request = await service.submitRequest(employeeId, locationId, 6);
     const client = getHcmClient(service);
-    const getSpy = jest
-      .spyOn(client, 'get')
+    const getSpy = spyOn(client, 'get')
       .mockRejectedValueOnce(hcmError(500))
       .mockRejectedValueOnce(hcmError(503))
       .mockResolvedValueOnce({ data: { balance: 10 } });
-    const postSpy = jest
-      .spyOn(client, 'post')
-      .mockResolvedValueOnce({ data: { success: true } });
+    const postSpy = spyOn(client, 'post').mockResolvedValueOnce({
+      data: { success: true },
+    });
 
     const approved = await service.approveRequest(request.id);
 
@@ -181,8 +181,8 @@ describe('TimeOffService', () => {
     await seedBalance(10);
     const request = await service.submitRequest(employeeId, locationId, 2);
     const client = getHcmClient(service);
-    const getSpy = jest.spyOn(client, 'get').mockRejectedValue(hcmError(400));
-    const postSpy = jest.spyOn(client, 'post');
+    const getSpy = spyOn(client, 'get').mockRejectedValue(hcmError(400));
+    const postSpy = spyOn(client, 'post');
 
     await expect(service.approveRequest(request.id)).rejects.toBeInstanceOf(
       BadGatewayException,
@@ -219,7 +219,7 @@ describe('TimeOffService', () => {
     await balanceRepo.save(balance);
 
     const client = getHcmClient(service);
-    jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 1 } });
+    spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 1 } });
 
     const synced = await service.manualSync(employeeId, locationId);
 
@@ -256,7 +256,7 @@ describe('TimeOffService', () => {
     await balanceRepo.save(balance);
 
     const client = getHcmClient(service);
-    jest.spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 5 } });
+    spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 5 } });
 
     const synced = await service.manualSync(employeeId, locationId);
 
@@ -270,7 +270,7 @@ describe('TimeOffService', () => {
   it('manual sync maps HCM failures to BadGateway and records a REALTIME failure log', async () => {
     await seedBalance(10);
     const client = getHcmClient(service);
-    const getSpy = jest.spyOn(client, 'get').mockRejectedValue(hcmError(400));
+    const getSpy = spyOn(client, 'get').mockRejectedValue(hcmError(400));
 
     await expect(
       service.manualSync(employeeId, locationId),
@@ -294,9 +294,7 @@ describe('TimeOffService', () => {
   it('manual sync rejects invalid HCM balance payloads and logs the failure', async () => {
     await seedBalance(10);
     const client = getHcmClient(service);
-    jest
-      .spyOn(client, 'get')
-      .mockResolvedValueOnce({ data: { balance: 1.25 } });
+    spyOn(client, 'get').mockResolvedValueOnce({ data: { balance: 1.25 } });
 
     await expect(
       service.manualSync(employeeId, locationId),
@@ -331,7 +329,7 @@ describe('TimeOffService', () => {
       }),
     );
     const client = getHcmClient(service);
-    const postSpy = jest.spyOn(client, 'post').mockRejectedValue(hcmError(500));
+    const postSpy = spyOn(client, 'post').mockRejectedValue(hcmError(500));
 
     await service.retryUnfiledDeductions();
 

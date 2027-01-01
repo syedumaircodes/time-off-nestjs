@@ -1,5 +1,4 @@
 import {
-  IsDivisibleBy,
   IsNotEmpty,
   IsNumber,
   IsOptional,
@@ -8,6 +7,7 @@ import {
   MaxLength,
   Min,
 } from 'class-validator';
+import { IsHalfDayIncrement } from './is-half-day-increment.decorator';
 
 export class CreateRequestDto {
   @IsString()
@@ -18,7 +18,7 @@ export class CreateRequestDto {
   @IsNumber({ allowNaN: false, allowInfinity: false })
   @Min(0.5)
   @Max(365)
-  @IsDivisibleBy(0.5) // Whole days or half-day increments only
+  @IsHalfDayIncrement() // Whole days or half-day increments only
   days: number;
 
   @IsOptional()

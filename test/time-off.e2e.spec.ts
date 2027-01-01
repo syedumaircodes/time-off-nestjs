@@ -1,5 +1,17 @@
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  beforeEach,
+  afterAll,
+} from 'bun:test';
 import { Test, TestingModule } from '@nestjs/testing';
-import { INestApplication, ValidationPipe } from '@nestjs/common';
+import {
+  INestApplication,
+  ValidationPipe,
+  VersioningType,
+} from '@nestjs/common';
 import request from 'supertest';
 import { createHmac } from 'crypto';
 import type { Server } from 'http';
@@ -106,7 +118,18 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     }).compile();
 
     app = moduleFixture.createNestApplication({ rawBody: true });
-    app.useGlobalPipes(new ValidationPipe());
+    app.setGlobalPrefix('api');
+    app.enableVersioning({
+      type: VersioningType.URI,
+      defaultVersion: '1',
+    });
+    app.useGlobalPipes(
+      new ValidationPipe({
+        whitelist: true,
+        forbidNonWhitelisted: true,
+        transform: true,
+      }),
+    );
     await app.init();
 
     dataSource = app.get(DataSource);

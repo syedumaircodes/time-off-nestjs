@@ -5,10 +5,12 @@ import * as path from 'path';
 import { LeaveBalance } from '../entities/leave-balance.entity';
 import { TimeOffRequest } from '../entities/time-off-request.entity';
 import { SyncLog } from '../entities/sync-log.entity';
+import { WebhookNonce } from '../entities/webhook-nonce.entity';
 import { InitialSchema1735689600000 } from '../migrations/1735689600000-InitialSchema';
 import { AddRequestIndexes1735689600001 } from '../migrations/1735689600001-AddRequestIndexes';
 import { UseIntegerHalfDayUnits1735689600002 } from '../migrations/1735689600002-UseIntegerHalfDayUnits';
 import { ConstrainRequestStatusAndFailureReason1735689600003 } from '../migrations/1735689600003-ConstrainRequestStatusAndFailureReason';
+import { CreateWebhookNonceTable1735689600004 } from '../migrations/1735689600004-CreateWebhookNonceTable';
 
 /**
  * Resolve the SQLite database location.
@@ -59,7 +61,7 @@ export function buildTypeOrmOptions(
       db.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
       db.pragma('synchronous = NORMAL');
     },
-    entities: [LeaveBalance, TimeOffRequest, SyncLog],
+    entities: [LeaveBalance, TimeOffRequest, SyncLog, WebhookNonce],
     // Never auto-alter schema outside explicit development mode.
     synchronize,
     // Apply versioned migrations everywhere synchronize is disabled
@@ -69,6 +71,7 @@ export function buildTypeOrmOptions(
       AddRequestIndexes1735689600001,
       UseIntegerHalfDayUnits1735689600002,
       ConstrainRequestStatusAndFailureReason1735689600003,
+      CreateWebhookNonceTable1735689600004,
     ],
     migrationsRun: !synchronize,
   };
