@@ -59,11 +59,13 @@ npm install
 
 ### 2. Start the HCM Mock Server
 
-The microservice requires the mock HCM server to be running to simulate real-time synchronisation and failure scenarios.
+The microservice requires the mock HCM server to be running to simulate real-time synchronisation and failure scenarios. The mock is development/test-only and is excluded from the production build; it binds to `127.0.0.1` and refuses to start in production. For local development, opt in explicitly:
 
 ```bash
-node hcm-mock.js
+HCM_MOCK_ALLOW_LOCAL=true node hcm/hcm-mock.js
 ```
+
+Tests start and stop the mock automatically on an ephemeral loopback port.
 
 ### 3. Configure Secrets
 

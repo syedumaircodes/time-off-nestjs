@@ -1,4 +1,27 @@
+/**
+ * Development/test-only HCM mock.
+ *
+ * This file lives outside src/ and is not part of the NestJS production build.
+ * Never deploy or run it in production. It binds to loopback only and refuses
+ * to start unless NODE_ENV=test or HCM_MOCK_ALLOW_LOCAL=true is set.
+ */
 const express = require('express');
+
+const HCM_MOCK_HOST = '127.0.0.1';
+
+function assertAllowedToStart() {
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('HCM mock refuses to start when NODE_ENV=production');
+  }
+  if (
+    process.env.NODE_ENV !== 'test' &&
+    process.env.HCM_MOCK_ALLOW_LOCAL !== 'true'
+  ) {
+    throw new Error(
+      'HCM mock is test-only. Set NODE_ENV=test or HCM_MOCK_ALLOW_LOCAL=true for local development.',
+    );
+  }
+}
 
 function createHcmMock() {
   const app = express();
@@ -92,17 +115,28 @@ function createHcmMock() {
 }
 
 function startHcmMock(port = Number(process.env.HCM_MOCK_PORT) || 3001) {
+  assertAllowedToStart();
   const app = createHcmMock();
   return new Promise((resolve, reject) => {
-    const server = app.listen(port, () => resolve(server));
+    const server = app.listen(port, HCM_MOCK_HOST, () => resolve(server));
     server.on('error', reject);
   });
 }
 
 if (require.main === module) {
-  startHcmMock().then(() =>
-    console.log('HCM Mock Server running on port', process.env.HCM_MOCK_PORT || 3001),
-  );
+  startHcmMock()
+    .then((server) => {
+      const address = server.address();
+      const port =
+        address && typeof address === 'object'
+          ? address.port
+          : process.env.HCM_MOCK_PORT || 3001;
+      console.log(`HCM Mock Server running on http://${HCM_MOCK_HOST}:${port}`);
+    })
+    .catch((error) => {
+      console.error(error.message);
+      process.exitCode = 1;
+    });
 }
 
-module.exports = { createHcmMock, startHcmMock };
+module.exports = { createHcmMock, startHcmMock, HCM_MOCK_HOST };
