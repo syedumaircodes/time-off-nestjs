@@ -1,7 +1,7 @@
 {
   "name": "time-off-nestjs",
   "version": "0.0.1",
-  "description": "Take home project from ReadyOn and Wizdaa",
+  "description": "Time-off request and leave-balance service with resilient HR system sync",
   "author": "Syed Umair Ali",
   "private": true,
   "license": "UNLICENSED",

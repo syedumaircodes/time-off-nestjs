@@ -212,7 +212,7 @@ export class TimeOffService {
   }
 
   /**
-   * TRD 3.1 & 4.3: Concurrency Control via Manual Optimistic Locking
+   * Concurrency control via manual optimistic locking.
    */
   private isUniqueConstraintError(error: unknown): boolean {
     const err = error as {
@@ -478,7 +478,7 @@ export class TimeOffService {
   }
 
   /**
-   * TRD 4.4: Approval with Defensive re-verification
+   * Approval with defensive re-verification.
    */
   async approveRequest(requestId: string) {
     // Atomically claim PENDING -> PROCESSING. Only one caller wins.
@@ -619,7 +619,7 @@ export class TimeOffService {
         throw new BadGatewayException('HCM request failed');
       }
 
-      // TRD 4.6 Resilience: local approval, cron retries with same key.
+      // Resilience: approve locally and let the cron retry with the same key.
       logStructured('warn', 'hcm_down_optimistic_approval', {
         operation: 'approve_file_time_off',
         requestId,
@@ -638,7 +638,7 @@ export class TimeOffService {
   }
 
   /**
-   * TRD 4.5 & 7.3: Selective Failure Logic (batched).
+   * Selective failure logic (batched).
    *
    * Fetches all affected balances and PENDING requests in bulk, applies all
    * balance/request updates inside a single transaction, and writes sync logs

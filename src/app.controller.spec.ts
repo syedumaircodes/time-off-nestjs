@@ -17,7 +17,7 @@ describe('AppController', () => {
 
   describe('root', () => {
     it('should return the service greeting', () => {
-      expect(appController.getHello()).toBe('Hello Umair From Nest!');
+      expect(appController.getHello()).toBe('Time-off service is running');
     });
   });
 });

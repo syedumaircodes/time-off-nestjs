@@ -53,7 +53,7 @@ function createHcmMock() {
   });
 
   app.post('/time-off', (req, res) => {
-    // TRD 7.3: Handle simulated HCM errors
+    // Handle simulated HCM errors
     if (config.forceErrorCode) {
       return res
         .status(config.forceErrorCode)

@@ -153,7 +153,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     }
   });
 
-  describe('1. Balance & Request Lifecycle (TRD 7.3)', () => {
+  describe('1. Balance & Request Lifecycle', () => {
     it('should handle the full happy path: Sync -> Submit -> Approve', async () => {
       const empId = 'lifecycle_user';
       await signedWebhook(app, {
@@ -197,7 +197,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('2. Concurrency Control (TRD 3.1 & 4.3)', () => {
+  describe('2. Concurrency Control', () => {
     it('should prevent double-spending via simultaneous requests (Optimistic Locking)', async () => {
       const empId = 'race_user';
       await signedWebhook(app, {
@@ -227,7 +227,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('3. Defensive HCM Sync Edge Cases (TRD 4.5 & 7.3)', () => {
+  describe('3. Defensive HCM Sync Edge Cases', () => {
     it('should auto-fail PENDING requests if Batch Sync reduces balance', async () => {
       const empId = 'defensive_sync_user';
       await signedWebhook(app, {
@@ -258,7 +258,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('4. Resilience & Unavailability (TRD 4.6)', () => {
+  describe('4. Resilience & Unavailability', () => {
     it('should implement Optimistic Approval when HCM returns 500', async () => {
       const empId = 'resilience_user';
       await signedWebhook(app, {
@@ -284,7 +284,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('5. Unit — Balance Calculation Logic (TRD 7.2)', () => {
+  describe('5. Unit — Balance Calculation Logic', () => {
     it('should compute effective balance as availableDays minus reservedDays', async () => {
       const empId = 'unit_balance_user';
       await signedWebhook(app, {
@@ -308,7 +308,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('6. Request Lifecycle — Cancellation & Rejection (TRD 7.3)', () => {
+  describe('6. Request Lifecycle — Cancellation & Rejection', () => {
     it('should restore reservedDays when a PENDING request is cancelled', async () => {
       const empId = 'cancel_user';
       await signedWebhook(app, {
@@ -332,7 +332,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('7. Layer 2 — Approval Blocked by Real-Time HCM Re-fetch (TRD 4.4)', () => {
+  describe('7. Layer 2 — Approval Blocked by Real-Time HCM Re-fetch', () => {
     it('should block approval when HCM live balance is lower than days requested', async () => {
       const empId = 'layer2_user';
       await signedWebhook(app, {
@@ -408,7 +408,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     });
   });
 
-  describe('9. HCM Mock — Additional Error Scenarios (TRD 7.3)', () => {
+  describe('9. HCM Mock — Additional Error Scenarios', () => {
     it('should treat HCM timeout same as 500', async () => {
       const empId = 'timeout_user';
       await signedWebhook(app, {
@@ -434,7 +434,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
     }, 15000);
   });
 
-  describe('10. Concurrency — Serialized Submissions (TRD 3.1 & 4.3)', () => {
+  describe('10. Concurrency — Serialized Submissions', () => {
     it('should serialize concurrent submissions without double-spending', async () => {
       const empId = 'concurrent_user';
       await signedWebhook(app, {

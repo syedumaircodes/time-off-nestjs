@@ -1,75 +1,158 @@
-# Time-Off Microservice — ExampleHR
+# Time-Off Management Service
 
-- **Author:** Syed Umair Ali
-- **Assignment:** ExampleHR Take-Home Engineering Challenge
-- **Architecture:** Defensive Synchronisation & Distributed Consistency
+A backend service that lets employees request time off and managers approve or reject it, while keeping leave balances accurate and consistent with an external HR/HCM system.
 
-## Executive Summary
+### The problem
 
-This microservice manages the full lifecycle of employee time-off requests while maintaining balance integrity across two systems: ExampleHR's local database and an external Human Capital Management (HCM) system (e.g. Workday, SAP).
+Most organizations track leave in two places: an internal app employees use day to day, and an external HR/HCM system that is the official source of truth for balances.
 
-The central challenge is distributed consistency — the HCM is the source of truth, but employees need instant feedback and the system must remain available even when HCM is slow or down. The solution is a **3-Layer Validation Strategy** combined with **Manual Optimistic Locking** and an **Approval-Only Deduction Model**.
+That creates a few everyday problems:
 
-## Tech Stack
+- An employee can submit several requests that each look affordable, but together exceed their balance.
+- Two managers can approve the same request at the same time, or an employee can click "submit" twice.
+- The HR system can be slow or temporarily unavailable. Employees should not be blocked from requesting time off because of that.
+- The HR system's balance can change between the time a request is submitted and the time it is approved.
 
-| Layer       | Technology                                        |
-| ----------- | ------------------------------------------------- |
-| Framework   | NestJS v12 (Node.js)                              |
-| Database    | SQLite + TypeORM                                  |
-| Concurrency | Manual Optimistic Locking (Atomic Update Pattern) |
-| Resilience  | @nestjs/schedule (Cron recovery)                  |
-| Testing     | bun test + Supertest                              |
+### What this service does
 
-## Key Architectural Decisions
+- Shows an employee their cached leave balances and requests.
+- Accepts time-off requests, cancelling them while they are still pending, and lets managers approve or reject them.
+- Keeps balances in sync with the HR/HCM system through signed batch webhooks and manual refreshes.
+- Protects against over-booking, duplicate submissions, concurrent approvals, and HR system outages.
 
-### 1. Approval-Only HCM Deduction (TRD Section 4.4)
+### Why it was built this way
 
-HCM is never debited at submission — only at approval. A pending request is an intent, not confirmed leave. This avoids needing a refund/reversal API on HCM for every rejection or cancellation, and keeps HCM free of unconfirmed state.
+Think of it as a **reservation system**:
 
-- **Submission:** local Layer 1 pre-check only. `reservedDays` is incremented locally. No HCM call.
-- **Approval:** real-time HCM balance re-fetch (Layer 2) → deduction filed to HCM (Layer 3).
-- **Rejection / Cancellation:** `reservedDays` restored locally. No HCM call required.
+1. **Submitting a request reserves days locally.** The days are not deducted yet, but they are held so they cannot be promised to another request. The employee gets an instant answer without waiting for the HR system.
+2. **Approval is the point of no return.** Before approving, the service checks the HR system's live balance. If the balance is still sufficient, the request is approved and the deduction is filed with the HR system.
+3. **Rejecting or cancelling simply releases the hold.** No refund call to the HR system is needed.
+4. **If the HR system is down during approval, the request is still approved locally.** A background job keeps retrying the filing until the HR system recovers. Because each filing carries a stable idempotency key, a retry can never deduct twice.
+5. **If the HR system later reports a lower balance,** pending requests that no longer fit are failed automatically and their reserved days are released.
 
-### 2. Reserved Days Pattern — Local Escrow (TRD Section 4.2)
+This gives employees fast feedback, keeps managers unblocked, and keeps balances consistent even when the HR system is unreliable.
 
-All balance validation runs against `availableDays − reservedDays`, not `availableDays` alone. This prevents an employee from submitting multiple requests that collectively exceed their balance while each is individually awaiting manager approval.
+---
 
-### 3. Manual Optimistic Locking (TRD Section 4.3)
+## Key Features
 
-Concurrency is handled via atomic `UPDATE ... WHERE version = :captured` statements. If a concurrent write invalidates the captured version, the operation retries up to 3 times with exponential backoff. On exhaustion it returns `409 Conflict` — deliberately distinct from `400 Bad Request` (validation failure), so callers can distinguish the two failure modes.
+- **Reserved-day accounting** so pending requests cannot collectively exceed the balance.
+- **Three-point validation:** local check on submission, live HR balance check on approval, and final deduction filing.
+- **Concurrency safety:** optimistic locking with retries and serialized local writes, so simultaneous requests cannot double-spend.
+- **Graceful degradation:** approvals succeed locally when the HR system is unavailable; a cron worker files them later.
+- **Dead-letter handling:** definitive HR rejections and exhausted retries are marked clearly for review instead of retrying forever.
+- **Idempotency:** duplicate submissions and retried HR filings return the existing result rather than creating or deducting twice.
+- **Secure by default:** role-based access, HMAC-signed webhooks with replay protection, rate limiting, request-size limits, security headers, and input validation.
+- **Observability:** structured JSON logs and correlation IDs on every request.
 
-### 4. Graceful Degradation (TRD Section 4.6)
+---
 
-Submission is fully decoupled from HCM availability — no HCM call is made at that stage, so employees always get instant feedback regardless of HCM status.
+### Tech stack
 
-At approval, if the HCM deduction call fails after retries (500 / timeout), the request is saved as `APPROVED` with `hcmFiled = false`. A background cron job retries unfiled deductions every 60 seconds until HCM recovers. A hard `400` from HCM (data error) blocks the approval entirely to prevent data corruption.
+| Layer       | Technology                                    |
+| ----------- | --------------------------------------------- |
+| Framework   | NestJS (Node.js)                              |
+| Database    | SQLite + TypeORM                              |
+| Concurrency | Manual optimistic locking + serialized writes |
+| Resilience  | Scheduled retry worker (@nestjs/schedule)     |
+| Testing     | bun test + Supertest                          |
 
-### 5. Idempotency & Audit Trail (TRD Section 8)
+### Request lifecycle
 
-- Submitting the same request UUID multiple times returns the existing record rather than creating a duplicate.
-- Every batch sync event is recorded in a `sync_log` table for a full audit trail.
+```text
+Employee submits request
+  -> Local check: availableDays - reservedDays >= daysRequested?
+  -> Increase reservedDays, save PENDING request
+  -> Return immediately (no HR system call)
+
+Manager approves
+  -> Claim PENDING request as PROCESSING (only one approver wins)
+  -> Fetch live balance from HR system
+  -> Sufficient? File deduction (with Idempotency-Key = request id)
+  -> Mark APPROVED, decrement availableDays and reservedDays
+  -> If HR system is unavailable: mark APPROVED with hcmFiled = false,
+     background worker retries the filing
+
+Manager rejects / Employee cancels
+  -> Release reservedDays, mark REJECTED or CANCELLED
+```
+
+### Core design decisions
+
+**1. Approval-only deduction**
+
+The HR system is debited only at approval. A pending request is an intent, not confirmed leave, so rejection and cancellation never require a reversal call to the HR system.
+
+**2. Reserved days (local escrow)**
+
+Every validation compares against `availableDays - reservedDays`, not `availableDays` alone. This prevents an employee from stacking individually valid requests into an invalid total.
+
+**3. Three validation points**
+
+- **Submission:** local balance check, no HR call.
+- **Approval:** live HR balance re-fetch before filing.
+- **Filing:** deduction posted to the HR system with a stable idempotency key.
+
+**4. Optimistic locking and serialized writes**
+
+Balance updates use `UPDATE ... WHERE version = :captured`. A version conflict triggers a retry with exponential backoff and jitter; exhausted contention returns `409 Conflict`, distinct from a `400 Bad Request` validation failure. Local mutations are also serialized through an in-process queue, which fits SQLite's single-writer model.
+
+**5. Outbox-style HR filing and recovery**
+
+When the HR system returns a transient failure (network error, timeout, `429`, `5xx`), the approval is saved locally with `hcmFiled = false`. A worker runs every minute, atomically leases unfiled requests, and retries with the same idempotency key. Definitive `4xx` responses and exhausted retries move the request to `DEAD_LETTER`. Stale `PROCESSING` requests left by a crash are also recovered.
+
+**6. Balance sync with selective failures**
+
+Batch webhooks and manual sync update cached balances and evaluate pending requests oldest-first. Requests that still fit remain pending; those that no longer fit are failed with `BALANCE_REDUCED_BY_HCM` and their reserved days are released.
+
+**7. Idempotency and audit trail**
+
+- Submitting the same request id / `Idempotency-Key` returns the existing record.
+- Reusing an idempotency key for a different employee or location returns `409`.
+- Every batch sync event is recorded in a sync log table.
+
+**8. Security**
+
+- HMAC-SHA256 webhook signatures verified over the raw request bytes with timing-safe comparison.
+- Persistent nonce store rejects replays across restarts and multiple instances.
+- Timestamps are accepted in seconds or milliseconds and must be within a five-minute window.
+- Bearer tokens are signed with HMAC-SHA256 and carry an expiry.
+- Identifier route parameters are bounded and character-validated.
+
+### Data model
+
+- **Leave balances:** per employee and location, tracking `availableDays`, `reservedDays`, and a version for optimistic locking.
+- **Time-off requests:** status (`PENDING`, `PROCESSING`, `APPROVED`, `REJECTED`, `CANCELLED`, `FAILED`, `DEAD_LETTER`), requested days, HR filing state, retry metadata, and failure reason.
+- **Sync logs:** audit history of batch and real-time balance syncs.
+- **Webhook nonces:** shared replay-protection records with expiry.
+
+---
 
 ## Getting Started
 
-### 1. Install Dependencies
+### Prerequisites
+
+- [Bun](https://bun.sh) for installing dependencies, running the service, and running tests.
+
+### 1. Install dependencies
 
 ```bash
-npm install
+bun install
 ```
 
-### 2. Start the HCM Mock Server
+### 2. Start the mock HR/HCM server (local development only)
 
-The microservice requires the mock HCM server to be running to simulate real-time synchronisation and failure scenarios. The mock is development/test-only and is excluded from the production build; it binds to `127.0.0.1` and refuses to start in production. For local development, opt in explicitly:
+The mock simulates the external HR system, including balance lookups, deductions, idempotency, and failure modes. It binds to `127.0.0.1`, refuses to run with `NODE_ENV=production`, and requires explicit opt-in for local development:
 
 ```bash
-HCM_MOCK_ALLOW_LOCAL=true node hcm/hcm-mock.js
+HCM_MOCK_ALLOW_LOCAL=true bun hcm/hcm-mock.js
 ```
 
-Tests start and stop the mock automatically on an ephemeral loopback port.
+The test suite starts and stops its own mock automatically on an ephemeral loopback port.
 
-### 3. Configure Secrets
+### 3. Configure environment variables
 
-Configure the service via environment variables (validated at startup; missing or invalid required values fail fast):
+Required values are validated at startup; missing or invalid configuration fails fast.
 
 ```bash
 export HCM_WEBHOOK_SECRET="your-strong-shared-secret"   # required
@@ -83,105 +166,138 @@ export BODY_SIZE_LIMIT="100kb"                          # optional, default 100k
 export CORS_ORIGINS="https://app.example.com"           # optional, comma-separated allowlist
 ```
 
-API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`; roles are `employee`, `manager`, and `admin`. Tokens include an expiry (default 1 hour).
+API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`. Roles are `employee`, `manager`, and `admin`; tokens include an expiry (default one hour).
 
-### 4. Start the Microservice
+### 4. Start the service
 
 ```bash
-npm run start
+bun run start
 ```
 
-The service will be available at `http://localhost:3000`, with versioned routes under `/api/v1` (for example `/api/v1/employees/:id/balances`). Responses include Helmet security headers, requests are rate-limited (stricter limits on webhook and approval endpoints), and request bodies are limited to `BODY_SIZE_LIMIT`.
+The API is served at `http://localhost:3000` with versioned routes under `/api/v1` (for example `/api/v1/employees/:id/balances`). Responses include Helmet security headers, requests are rate-limited (with stricter limits on webhook and approval endpoints), and request bodies are capped at `BODY_SIZE_LIMIT`.
 
+---
 
 ## Authentication & Authorization
 
-All endpoints except the HMAC-authenticated HCM webhook require an `Authorization: Bearer <token>` header.
+All endpoints except the HMAC-authenticated HR webhook require an `Authorization: Bearer <token>` header.
 
-| Role | Access |
-| :--- | :--- |
-| `employee` | Only their own `/employees/:id/...` balances, requests, submissions, and cancellations (ownership enforced by `:id` and request ownership). |
-| `manager` | Read employee records, and approve/reject requests. |
-| `admin` | All manager actions plus manual HCM sync (`/sync/...`). |
+| Role       | Access                                                                                                                         |
+| :--------- | :----------------------------------------------------------------------------------------------------------------------------- |
+| `employee` | Only their own balances, requests, submissions, and cancellations. Ownership is enforced by employee id and request ownership. |
+| `manager`  | Read employee records and approve or reject requests.                                                                          |
+| `admin`    | All manager actions plus manual HR balance sync.                                                                               |
 
-Missing, invalid, or expired tokens receive `401 Unauthorized`; insufficient roles or cross-employee access receive `403 Forbidden`.
+Missing, invalid, or expired tokens receive `401 Unauthorized`. Insufficient roles or cross-employee access receive `403 Forbidden`.
 
-## API Surface
+---
 
-### 1. Employee Endpoints
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| **GET** | `/employees/:id/balances` | Returns cached balances. Triggers background HCM refresh if stale (TTL 5m). |
-| **GET** | `/employees/:id/requests` | List all time-off requests for an employee (ordered by newest). |
-| **POST** | `/employees/:id/requests` | Submit a request. Runs **Layer 1** check and increments `reservedDays`. |
-| **DELETE**| `/employees/:id/requests/:requestId` | Cancel a **PENDING** request. Restores `reservedDays` locally. |
+## API Reference
 
-**POST `/employees/:id/requests` Body:**
+All routes below are prefixed with `/api/v1`.
+
+### Employee endpoints
+
+| Method     | Path                                 | Description                                                       |
+| :--------- | :----------------------------------- | :---------------------------------------------------------------- |
+| **GET**    | `/employees/:id/balances`            | Return cached balances for the employee.                          |
+| **GET**    | `/employees/:id/requests`            | List the employee's requests, newest first.                       |
+| **POST**   | `/employees/:id/requests`            | Submit a request. Runs the local balance check and reserves days. |
+| **DELETE** | `/employees/:id/requests/:requestId` | Cancel a `PENDING` request and release its reserved days.         |
+
+**POST `/employees/:id/requests` body:**
+
 ```json
 {
   "locationId": "string",
-  "days": number
+  "days": 0.5
 }
 ```
 
-### 2. Manager Endpoints
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| **PATCH** | `/requests/:id/approve` | Triggers **Layer 2** (HCM re-fetch) and **Layer 3** (HCM deduction). |
-| **PATCH** | `/requests/:id/reject` | Transitions status to REJECTED and restores `reservedDays`. |
+`days` must be a whole or half-day increment. An optional `Idempotency-Key` header (or `requestId` body field) makes submission safe to retry.
 
-### 3. System & Webhook Endpoints
-| Method | Path | Description |
-| :--- | :--- | :--- |
-| **POST** | `/webhooks/hcm/balances` | Batch ingestion from HCM. Processes selective failures and logs sync events. Requires HMAC headers (see below). |
-| **POST** | `/sync/employees/:id/locations/:locId` | Admin-only trigger to force a real-time balance refresh from HCM. |
+### Manager endpoints
 
-#### Webhook Authentication
+| Method    | Path                    | Description                                                                |
+| :-------- | :---------------------- | :------------------------------------------------------------------------- |
+| **PATCH** | `/requests/:id/approve` | Re-check the live HR balance, file the deduction, and approve the request. |
+| **PATCH** | `/requests/:id/reject`  | Reject a pending request and release reserved days.                        |
+
+### System endpoints
+
+| Method   | Path                                        | Description                                                             |
+| :------- | :------------------------------------------ | :---------------------------------------------------------------------- |
+| **POST** | `/webhooks/hcm/balances`                    | Receive a batch balance sync from the HR system. Requires HMAC headers. |
+| **POST** | `/sync/employees/:id/locations/:locationId` | Admin-only real-time balance refresh from the HR system.                |
+
+### Webhook authentication
 
 Every request to `POST /webhooks/hcm/balances` must include:
 
-| Header | Description |
-| :--- | :--- |
-| `x-hcm-signature` | Hex-encoded HMAC-SHA256 of `${timestamp}.${nonce}.${rawBody}` using `HCM_WEBHOOK_SECRET` |
-| `x-hcm-timestamp` | Unix epoch timestamp in seconds or milliseconds; must be within 5 minutes of server time |
-| `x-hcm-nonce` | Unique value per request (8–200 chars); reused nonces are rejected |
+| Header            | Description                                                                               |
+| :---------------- | :---------------------------------------------------------------------------------------- |
+| `x-hcm-signature` | Hex-encoded HMAC-SHA256 of `${timestamp}.${nonce}.${rawBody}` using `HCM_WEBHOOK_SECRET`. |
+| `x-hcm-timestamp` | Unix epoch timestamp in seconds or milliseconds, within five minutes of server time.      |
+| `x-hcm-nonce`     | Unique value per request (8–200 characters); reused nonces are rejected.                  |
 
-Signatures are verified against the exact raw request bytes using a timing-safe comparison. Missing, invalid, expired, or replayed requests receive `401 Unauthorized`.
+Signatures are checked against the exact raw request bytes with a timing-safe comparison. Missing, invalid, expired, or replayed requests receive `401 Unauthorized`.
 
+---
 
-## Test Suite
+## Failure Behaviour at a Glance
 
-The test suite is structured in four layers as specified in the TRD. Every layer tests a distinct boundary — from pure business logic through to real HTTP calls against the mock HCM server.
+| Situation                                                              | What happens                                                                                                             |
+| :--------------------------------------------------------------------- | :----------------------------------------------------------------------------------------------------------------------- |
+| Request exceeds local effective balance                                | `400 Bad Request`, nothing written.                                                                                      |
+| Concurrent requests compete for the same days                          | Serialized/optimistic handling lets only affordable requests succeed; contention exhaustion returns `409`.               |
+| Two managers approve the same request                                  | One wins; the other receives `409`, and the HR system is debited once.                                                   |
+| HR system is slow, times out, or returns `5xx` during approval         | Request is approved locally with `hcmFiled = false`; the worker retries filing with the same idempotency key.            |
+| HR system returns a definitive `4xx`                                   | The approval or filing fails, reserved days are released, and the request carries a clear failure reason.                |
+| Balance drops after a request was submitted                            | Pending requests that no longer fit are failed and their reserved days released; requests that still fit remain pending. |
+| Worker exhausts retries or the HR system definitively rejects a filing | Request moves to `DEAD_LETTER` for manual review.                                                                        |
 
-| #   | Describe Block                         | Test Name                                                                                                        | TRD Reference |
-| --- | -------------------------------------- | ---------------------------------------------------------------------------------------------------------------- | ------------- |
-| 1   | Balance & Request Lifecycle            | Full happy path: Sync → Submit → Approve, final balance correct                                                  | 7.3           |
-| 2   | Balance & Request Lifecycle            | Submission rejected when effective balance insufficient (Layer 1)                                                | 7.3           |
-| 3   | Concurrency Control                    | Simultaneous over-budget requests — one 201, one 400 (Optimistic Locking)                                        | 3.1 & 4.3     |
-| 4   | Defensive HCM Sync Edge Cases          | Batch sync reduces balance — pending request auto-failed                                                         | 4.5 & 7.3     |
-| 5   | Resilience & Unavailability            | HCM 500 on deduction — optimistic approval, `hcmFiled = false`                                                   | 4.6           |
-| 6   | Unit — Balance Calculation Logic       | `availableDays` unchanged, `reservedDays` incremented at submission; second request blocked by effective balance | 7.2           |
-| 7   | Cancellation & Rejection               | Cancelling PENDING request restores `reservedDays` to zero                                                       | 7.3           |
-| 8   | Layer 2 — Approval Blocked by Re-fetch | Approval returns 400 when HCM live balance is lower than days requested                                          | 4.4           |
-| 9   | Selective Fail on Batch Sync           | 3-day request survives balance drop to 4; 6-day request fails                                                    | 7.3           |
-| 10  | HCM Mock — Additional Errors           | HCM timeout treated same as 500 — request approved, `hcmFiled` pending                                           | 7.3           |
-| 11  | Concurrency — Lock Exhaustion          | 15 simultaneous requests — all responses are 201 or 409, never 500                                               | 3.1 & 4.3     |
+---
 
-### Run the Test Suite
+## Testing
+
+The project has **38 automated tests** across five files:
+
+- **17 unit tests** covering DTO validation, idempotent parsing, safe-id route validation, balance accounting, optimistic-locking contention, HR retry/error handling, manual sync, and the background retry worker.
+- **21 end-to-end tests** against a real HTTP app and mock HR server, covering the full lifecycle, concurrency, selective webhook failures, resilience and timeouts, cancellation, authentication/authorization/ownership, and webhook signature/replay protection.
+
+Run everything:
 
 ```bash
-bun test src          # unit tests
-bun run test:e2e      # end-to-end tests (starts the HCM mock automatically)
+bun test                # all unit and e2e tests
+bun test src            # unit tests only
+bun run test:e2e        # end-to-end tests only
+```
+
+Additional checks:
+
+```bash
+bunx tsc --noEmit       # type-check
+bun run lint            # lint
 ```
 
 ---
 
-## Agentic Development Reflection
+## Project Structure
 
-This project was built using an agentic workflow:
+```text
+src/
+  auth/            Bearer token verification, roles, ownership
+  config/          Startup environment validation
+  database/        TypeORM/SQLite configuration and migrations
+  dto/             Request payload validation and safe route IDs
+  entities/        Balance, request, sync log, webhook nonce
+  migrations/      Versioned schema changes
+  observability/   Correlation IDs and structured logging
+  time-off.*       Core service, controller, and tests
+hcm/
+  hcm-mock.js      Local/test HR system simulator
+test/
+  time-off.e2e.spec.ts   End-to-end suite
+```
 
-1. **Design first.** A comprehensive Technical Requirements Document (TRD) was authored before a single line of code was written. The TRD defines system boundaries, data model, API contracts, failure modes, and alternative approaches considered.
-2. **AI orchestration.** The TRD was used as the master prompt to generate the NestJS architecture, entity definitions, service logic, and mock HCM server.
-3. **Iterative refinement.** Every generated output was reviewed against the TRD for correctness. Key issues caught during review — including a critical contradiction in when the HCM deduction should occur — were resolved at the design level first, then the code was regenerated to match. The test suite was used to verify behaviour, not just to achieve a pass rate.
-
-The agentic approach worked best when the TRD was precise. Vague prompts produced generic code; precise specifications with explicit failure modes produced robust, correct implementations.
+---
