@@ -1,0 +1,139 @@
+import { MigrationInterface, QueryRunner } from 'typeorm';
+
+/**
+ * Enforce valid request statuses and bound failureReason at the database
+ * level. SQLite requires recreating the table to add check constraints.
+ */
+export class ConstrainRequestStatusAndFailureReason1735689600003
+  implements MigrationInterface
+{
+  name = 'ConstrainRequestStatusAndFailureReason1735689600003';
+
+  private async hasConstraint(
+    queryRunner: QueryRunner,
+    constraintName: string,
+  ): Promise<boolean> {
+    const rows = await queryRunner.query(
+      `SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'time_off_request'`,
+    );
+    const sql = rows?.[0]?.sql ?? '';
+    return sql.includes(constraintName);
+  }
+
+  public async up(queryRunner: QueryRunner): Promise<void> {
+    if (await this.hasConstraint(queryRunner, 'CHK_time_off_request_status')) {
+      return;
+    }
+
+    await queryRunner.query(`
+      CREATE TABLE "time_off_request_new" (
+        "id" varchar PRIMARY KEY NOT NULL,
+        "employeeId" varchar NOT NULL,
+        "locationId" varchar NOT NULL,
+        "daysRequestedHalfDays" integer NOT NULL,
+        "status" varchar NOT NULL DEFAULT ('PENDING'),
+        "hcmFiled" boolean NOT NULL DEFAULT (0),
+        "failureReason" varchar(500),
+        "hcmRetryCount" integer NOT NULL DEFAULT (0),
+        "nextRetryAt" bigint,
+        "createdAt" datetime NOT NULL DEFAULT (datetime('now')),
+        "updatedAt" datetime NOT NULL DEFAULT (datetime('now')),
+        CONSTRAINT "CHK_time_off_request_days_requested_half_days" CHECK ("daysRequestedHalfDays" > 0 AND "daysRequestedHalfDays" = CAST("daysRequestedHalfDays" AS INTEGER)),
+        CONSTRAINT "CHK_time_off_request_status" CHECK ("status" IN ('PENDING', 'PROCESSING', 'APPROVED', 'REJECTED', 'CANCELLED', 'FAILED', 'DEAD_LETTER')),
+        CONSTRAINT "CHK_time_off_request_failure_reason_length" CHECK ("failureReason" IS NULL OR length("failureReason") <= 500)
+      )
+    `);
+    await queryRunner.query(`
+      INSERT INTO "time_off_request_new"
+        ("id", "employeeId", "locationId", "daysRequestedHalfDays", "status", "hcmFiled", "failureReason", "hcmRetryCount", "nextRetryAt", "createdAt", "updatedAt")
+      SELECT
+        "id",
+        "employeeId",
+        "locationId",
+        "daysRequestedHalfDays",
+        "status",
+        "hcmFiled",
+        substr("failureReason", 1, 500),
+        "hcmRetryCount",
+        "nextRetryAt",
+        "createdAt",
+        "updatedAt"
+      FROM "time_off_request"
+    `);
+    await queryRunner.query(`DROP TABLE "time_off_request"`);
+    await queryRunner.query(
+      `ALTER TABLE "time_off_request_new" RENAME TO "time_off_request"`,
+    );
+
+    // Recreate request indexes dropped with the old table.
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_employee_location_status_created"
+      ON "time_off_request" ("employeeId", "locationId", "status", "createdAt")
+    `);
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_employee_created"
+      ON "time_off_request" ("employeeId", "createdAt")
+    `);
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_status_filed_retry_created"
+      ON "time_off_request" ("status", "hcmFiled", "nextRetryAt", "createdAt")
+    `);
+  }
+
+  public async down(queryRunner: QueryRunner): Promise<void> {
+    if (!(await this.hasConstraint(queryRunner, 'CHK_time_off_request_status'))) {
+      return;
+    }
+
+    await queryRunner.query(`
+      CREATE TABLE "time_off_request_old" (
+        "id" varchar PRIMARY KEY NOT NULL,
+        "employeeId" varchar NOT NULL,
+        "locationId" varchar NOT NULL,
+        "daysRequestedHalfDays" integer NOT NULL,
+        "status" varchar NOT NULL DEFAULT ('PENDING'),
+        "hcmFiled" boolean NOT NULL DEFAULT (0),
+        "failureReason" varchar,
+        "hcmRetryCount" integer NOT NULL DEFAULT (0),
+        "nextRetryAt" bigint,
+        "createdAt" datetime NOT NULL DEFAULT (datetime('now')),
+        "updatedAt" datetime NOT NULL DEFAULT (datetime('now')),
+        CONSTRAINT "CHK_time_off_request_days_requested_half_days" CHECK ("daysRequestedHalfDays" > 0 AND "daysRequestedHalfDays" = CAST("daysRequestedHalfDays" AS INTEGER))
+      )
+    `);
+    await queryRunner.query(`
+      INSERT INTO "time_off_request_old"
+        ("id", "employeeId", "locationId", "daysRequestedHalfDays", "status", "hcmFiled", "failureReason", "hcmRetryCount", "nextRetryAt", "createdAt", "updatedAt")
+      SELECT
+        "id",
+        "employeeId",
+        "locationId",
+        "daysRequestedHalfDays",
+        "status",
+        "hcmFiled",
+        "failureReason",
+        "hcmRetryCount",
+        "nextRetryAt",
+        "createdAt",
+        "updatedAt"
+      FROM "time_off_request"
+    `);
+    await queryRunner.query(`DROP TABLE "time_off_request"`);
+    await queryRunner.query(
+      `ALTER TABLE "time_off_request_old" RENAME TO "time_off_request"`,
+    );
+
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_employee_location_status_created"
+      ON "time_off_request" ("employeeId", "locationId", "status", "createdAt")
+    `);
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_employee_created"
+      ON "time_off_request" ("employeeId", "createdAt")
+    `);
+    await queryRunner.query(`
+      CREATE INDEX IF NOT EXISTS "IDX_time_off_request_status_filed_retry_created"
+      ON "time_off_request" ("status", "hcmFiled", "nextRetryAt", "createdAt")
+    `);
+  }
+}

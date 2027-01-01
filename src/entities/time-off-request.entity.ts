@@ -40,6 +40,14 @@ export enum RequestStatus {
   'CHK_time_off_request_days_requested_half_days',
   '"daysRequestedHalfDays" > 0 AND "daysRequestedHalfDays" = CAST("daysRequestedHalfDays" AS INTEGER)',
 )
+@Check(
+  'CHK_time_off_request_status',
+  '"status" IN (\'PENDING\', \'PROCESSING\', \'APPROVED\', \'REJECTED\', \'CANCELLED\', \'FAILED\', \'DEAD_LETTER\')',
+)
+@Check(
+  'CHK_time_off_request_failure_reason_length',
+  '"failureReason" IS NULL OR length("failureReason") <= 500',
+)
 export class TimeOffRequest {
   @PrimaryGeneratedColumn('uuid')
   id: string;
@@ -63,7 +71,7 @@ export class TimeOffRequest {
   @Column({ default: false })
   hcmFiled: boolean;
 
-  @Column({ nullable: true })
+  @Column({ type: 'varchar', length: 500, nullable: true })
   failureReason: string;
 
   @Column({ default: 0 })

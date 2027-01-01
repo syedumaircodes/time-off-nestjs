@@ -8,6 +8,7 @@ import { SyncLog } from '../entities/sync-log.entity';
 import { InitialSchema1735689600000 } from '../migrations/1735689600000-InitialSchema';
 import { AddRequestIndexes1735689600001 } from '../migrations/1735689600001-AddRequestIndexes';
 import { UseIntegerHalfDayUnits1735689600002 } from '../migrations/1735689600002-UseIntegerHalfDayUnits';
+import { ConstrainRequestStatusAndFailureReason1735689600003 } from '../migrations/1735689600003-ConstrainRequestStatusAndFailureReason';
 
 /**
  * Resolve the SQLite database location.
@@ -55,6 +56,7 @@ export function buildTypeOrmOptions(
       InitialSchema1735689600000,
       AddRequestIndexes1735689600001,
       UseIntegerHalfDayUnits1735689600002,
+      ConstrainRequestStatusAndFailureReason1735689600003,
     ],
     migrationsRun: !synchronize,
   };
