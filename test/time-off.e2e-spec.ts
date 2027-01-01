@@ -135,7 +135,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       const empId = 'lifecycle_user';
       await signedWebhook(app, {
         balances: [{ employeeId: empId, locationId: 'loc1', balance: 10 }],
-      }).expect(201);
+      }).expect(200);
       const sub = await request(httpServer(app))
         .post(`/api/v1/employees/${empId}/requests`)
         .set(auth(empId))
@@ -495,7 +495,7 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
         },
         { nonce: 'replay-nonce-12345678' },
       );
-      await req.send().expect(201);
+      await req.send().expect(200);
       await req.send().expect(401);
     });
 

@@ -14,6 +14,7 @@ import {
   InternalServerErrorException,
   ForbiddenException,
   UseGuards,
+  HttpCode,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
 import { Throttle } from '@nestjs/throttler';
@@ -146,6 +147,7 @@ export class TimeOffController {
   }
 
   @Post('webhooks/hcm/balances')
+  @HttpCode(200)
   @Public()
   @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async syncBatch(
