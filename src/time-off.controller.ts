@@ -16,6 +16,7 @@ import {
   ForbiddenException,
   UseGuards,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { TimeOffService } from './time-off.service';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { BatchSyncDto } from './dto/batch-sync.dto';
@@ -38,7 +39,10 @@ export class TimeOffController {
   // Verified nonces -> expiry timestamp (ms). Prevents replay within the window.
   private readonly usedNonces = new Map<string, number>();
 
-  constructor(private readonly timeOffService: TimeOffService) {}
+  constructor(
+    private readonly timeOffService: TimeOffService,
+    private readonly config: ConfigService,
+  ) {}
 
   private parsePagination(limit?: string, offset?: string) {
     const parse = (
@@ -200,7 +204,7 @@ export class TimeOffController {
       throw new UnauthorizedException('Invalid webhook nonce');
     }
 
-    const secret = process.env.HCM_WEBHOOK_SECRET;
+    const secret = this.config.get<string>('HCM_WEBHOOK_SECRET');
     if (!secret) {
       this.logger.error('HCM_WEBHOOK_SECRET is not configured');
       throw new InternalServerErrorException(

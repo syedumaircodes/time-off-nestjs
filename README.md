@@ -67,11 +67,16 @@ node hcm-mock.js
 
 ### 3. Configure Secrets
 
-Set the webhook and API auth secrets in the environment (never hardcode them):
+Configure the service via environment variables (validated at startup; missing or invalid required values fail fast):
 
 ```bash
-export HCM_WEBHOOK_SECRET="your-strong-shared-secret"
-export AUTH_TOKEN_SECRET="your-auth-signing-secret"
+export HCM_WEBHOOK_SECRET="your-strong-shared-secret"   # required
+export AUTH_TOKEN_SECRET="your-auth-signing-secret"     # required
+export HCM_BASE_URL="http://localhost:3001"             # required
+export PORT="3000"                                      # optional, default 3000
+export DATABASE_PATH="/absolute/path/database.sqlite"   # optional, defaults to project root
+export HCM_CONNECT_TIMEOUT_MS="500"                     # optional
+export HCM_READ_TIMEOUT_MS="1000"                       # optional
 ```
 
 API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`; roles are `employee`, `manager`, and `admin`. Tokens include an expiry (default 1 hour).

@@ -1,6 +1,8 @@
 import { Module } from '@nestjs/common';
+import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ScheduleModule } from '@nestjs/schedule';
+import { validateEnvironment } from './config/env.validation';
 
 // Entities
 import { LeaveBalance } from './entities/leave-balance.entity';
@@ -18,16 +20,23 @@ import { RolesGuard } from './auth/roles.guard';
 
 @Module({
   imports: [
-    // 1. Database Connection Configuration (resolved at module init so
-    // environment variables such as DATABASE_PATH are honored at runtime).
-    TypeOrmModule.forRootAsync({
-      useFactory: () => buildTypeOrmOptions(),
+    // 1. Validate and expose environment configuration globally. Missing or
+    // invalid required values fail fast during application startup.
+    ConfigModule.forRoot({
+      isGlobal: true,
+      validate: validateEnvironment,
     }),
 
-    // 2. Register Repositories for Injection in TimeOffService
+    // 2. Database Connection Configuration
+    TypeOrmModule.forRootAsync({
+      inject: [ConfigService],
+      useFactory: (config: ConfigService) => buildTypeOrmOptions(config),
+    }),
+
+    // 3. Register Repositories for Injection in TimeOffService
     TypeOrmModule.forFeature([LeaveBalance, TimeOffRequest, SyncLog]),
 
-    // 3. Enable Task Scheduling (for the retry Cron job)
+    // 4. Enable Task Scheduling (for the retry Cron job)
     ScheduleModule.forRoot(),
   ],
   controllers: [TimeOffController],

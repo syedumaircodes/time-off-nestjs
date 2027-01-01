@@ -7,6 +7,7 @@ import {
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
+import { ConfigService } from '@nestjs/config';
 import { IS_PUBLIC_KEY } from './auth.decorators';
 import type { AuthenticatedRequest } from './auth.types';
 import { verifyAuthToken } from './token.util';
@@ -15,7 +16,10 @@ import { verifyAuthToken } from './token.util';
 export class AuthGuard implements CanActivate {
   private readonly logger = new Logger(AuthGuard.name);
 
-  constructor(private readonly reflector: Reflector) {}
+  constructor(
+    private readonly reflector: Reflector,
+    private readonly config: ConfigService,
+  ) {}
 
   canActivate(context: ExecutionContext): boolean {
     const isPublic = this.reflector.getAllAndOverride<boolean>(IS_PUBLIC_KEY, [
@@ -30,7 +34,7 @@ export class AuthGuard implements CanActivate {
       throw new UnauthorizedException('Missing bearer token');
     }
 
-    const secret = process.env.AUTH_TOKEN_SECRET;
+    const secret = this.config.get<string>('AUTH_TOKEN_SECRET');
     if (!secret) {
       this.logger.error('AUTH_TOKEN_SECRET is not configured');
       throw new InternalServerErrorException(

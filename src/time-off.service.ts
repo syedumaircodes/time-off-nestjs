@@ -7,6 +7,7 @@ import {
   BadGatewayException,
   ForbiddenException,
 } from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
 import { InjectRepository } from '@nestjs/typeorm';
 import { DataSource, EntityManager, In, Repository } from 'typeorm';
 import { LeaveBalance } from './entities/leave-balance.entity';
@@ -16,14 +17,10 @@ import {
 } from './entities/time-off-request.entity';
 import { SyncLog } from './entities/sync-log.entity';
 import { Cron, CronExpression } from '@nestjs/schedule';
-import axios from 'axios';
+import axios, { AxiosInstance } from 'axios';
 import * as http from 'http';
 import * as https from 'https';
 
-const HCM_CONNECT_TIMEOUT_MS = Number(
-  process.env.HCM_CONNECT_TIMEOUT_MS ?? 500,
-);
-const HCM_READ_TIMEOUT_MS = Number(process.env.HCM_READ_TIMEOUT_MS ?? 1000);
 const HCM_MAX_ATTEMPTS = 3;
 const HCM_RETRY_BASE_DELAY_MS = 150;
 
@@ -37,19 +34,14 @@ class VersionMismatchError extends Error {
 @Injectable()
 export class TimeOffService {
   private readonly logger = new Logger(TimeOffService.name);
-  private readonly HCM_URL = 'http://localhost:3001';
+  private readonly HCM_URL: string;
   private static readonly HCM_CRON_MAX_RETRIES = 5;
   private static readonly HCM_CRON_BATCH_SIZE = 100;
   private static readonly HCM_RETRY_BASE_DELAY_MS = 60_000;
   private static readonly HCM_RETRY_MAX_DELAY_MS = 30 * 60_000;
   private static readonly HCM_CLAIM_LEASE_MS = 5 * 60_000;
   private static readonly PROCESSING_STALE_MS = 5 * 60_000;
-  private readonly hcmClient = axios.create({
-    baseURL: this.HCM_URL,
-    timeout: HCM_READ_TIMEOUT_MS,
-    httpAgent: new http.Agent({ timeout: HCM_CONNECT_TIMEOUT_MS }),
-    httpsAgent: new https.Agent({ timeout: HCM_CONNECT_TIMEOUT_MS }),
-  });
+  private readonly hcmClient: AxiosInstance;
   // SQLite has a single connection, so concurrent transactions cannot overlap.
   private submitQueue: Promise<void> = Promise.resolve();
 
@@ -97,7 +89,24 @@ export class TimeOffService {
     @InjectRepository(SyncLog)
     private syncLogRepo: Repository<SyncLog>,
     private dataSource: DataSource,
-  ) {}
+    private readonly config: ConfigService,
+  ) {
+    const hcmUrl = this.config.get<string>('HCM_BASE_URL');
+    if (!hcmUrl) {
+      throw new Error('HCM_BASE_URL is not configured');
+    }
+    this.HCM_URL = hcmUrl;
+    const connectTimeout =
+      this.config.get<number>('HCM_CONNECT_TIMEOUT_MS') ?? 500;
+    const readTimeout =
+      this.config.get<number>('HCM_READ_TIMEOUT_MS') ?? 1000;
+    this.hcmClient = axios.create({
+      baseURL: this.HCM_URL,
+      timeout: readTimeout,
+      httpAgent: new http.Agent({ timeout: connectTimeout }),
+      httpsAgent: new https.Agent({ timeout: connectTimeout }),
+    });
+  }
 
   private async runExclusive<T>(work: () => Promise<T>): Promise<T> {
     const previous = this.submitQueue;

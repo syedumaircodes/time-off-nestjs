@@ -1,4 +1,5 @@
 import { TypeOrmModuleOptions } from '@nestjs/typeorm';
+import { ConfigService } from '@nestjs/config';
 import * as fs from 'fs';
 import * as path from 'path';
 import { LeaveBalance } from '../entities/leave-balance.entity';
@@ -15,9 +16,9 @@ import { AddRequestIndexes1735689600001 } from '../migrations/1735689600001-AddR
  *   against the project root (not the process CWD) so behavior is stable.
  * - The default lives at the project root rather than depending on CWD.
  */
-export function resolveDatabasePath(): string {
+export function resolveDatabasePath(configuredValue?: string): string {
   const projectRoot = path.resolve(__dirname, '..', '..');
-  const configured = process.env.DATABASE_PATH?.trim();
+  const configured = configuredValue?.trim();
   if (configured === ':memory:') {
     return configured;
   }
@@ -29,11 +30,13 @@ export function resolveDatabasePath(): string {
   return path.resolve(projectRoot, 'database.sqlite');
 }
 
-export function buildTypeOrmOptions(): TypeOrmModuleOptions {
-  const database = resolveDatabasePath();
-  const isDevelopment = process.env.NODE_ENV === 'development';
+export function buildTypeOrmOptions(
+  config: ConfigService,
+): TypeOrmModuleOptions {
+  const database = resolveDatabasePath(config.get<string>('DATABASE_PATH'));
+  const isDevelopment = config.get<string>('NODE_ENV') === 'development';
   const synchronize =
-    isDevelopment && process.env.DB_SYNCHRONIZE !== 'false';
+    isDevelopment && config.get<string>('DB_SYNCHRONIZE') !== 'false';
 
   if (database !== ':memory:') {
     fs.mkdirSync(path.dirname(database), { recursive: true });
