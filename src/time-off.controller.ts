@@ -17,6 +17,7 @@ import {
   UseGuards,
 } from '@nestjs/common';
 import { ConfigService } from '@nestjs/config';
+import { Throttle } from '@nestjs/throttler';
 import { TimeOffService } from './time-off.service';
 import { CreateRequestDto } from './dto/create-request.dto';
 import { BatchSyncDto } from './dto/batch-sync.dto';
@@ -126,6 +127,7 @@ export class TimeOffController {
 
   @Patch('requests/:id/approve')
   @Roles('manager', 'admin')
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async approve(@Param('id') id: string) {
     return await this.timeOffService.approveRequest(id);
   }
@@ -147,6 +149,7 @@ export class TimeOffController {
 
   @Post('webhooks/hcm/balances')
   @Public()
+  @Throttle({ default: { limit: 30, ttl: 60_000 } })
   async syncBatch(
     @Req() req: RawBodyRequest<Request>,
     @Body() dto: BatchSyncDto,

@@ -77,6 +77,8 @@ export PORT="3000"                                      # optional, default 3000
 export DATABASE_PATH="/absolute/path/database.sqlite"   # optional, defaults to project root
 export HCM_CONNECT_TIMEOUT_MS="500"                     # optional
 export HCM_READ_TIMEOUT_MS="1000"                       # optional
+export BODY_SIZE_LIMIT="100kb"                          # optional, default 100kb
+export CORS_ORIGINS="https://app.example.com"           # optional, comma-separated allowlist
 ```
 
 API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`; roles are `employee`, `manager`, and `admin`. Tokens include an expiry (default 1 hour).
@@ -87,7 +89,7 @@ API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECR
 npm run start
 ```
 
-The service will be available at `http://localhost:3000`.
+The service will be available at `http://localhost:3000`, with versioned routes under `/api/v1` (for example `/api/v1/employees/:id/balances`). Responses include Helmet security headers, requests are rate-limited (stricter limits on webhook and approval endpoints), and request bodies are limited to `BODY_SIZE_LIMIT`.
 
 
 ## Authentication & Authorization

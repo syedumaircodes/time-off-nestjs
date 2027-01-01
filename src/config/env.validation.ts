@@ -6,6 +6,7 @@ import {
   IsOptional,
   IsString,
   IsUrl,
+  Matches,
   Max,
   Min,
   validateSync,
@@ -61,6 +62,17 @@ export class EnvironmentVariables {
   @IsOptional()
   @IsString()
   DB_SYNCHRONIZE?: string;
+
+  @IsOptional()
+  @IsString()
+  CORS_ORIGINS?: string;
+
+  @IsOptional()
+  @IsString()
+  @Matches(/^\d+(\.\d+)?(b|kb|mb)$/i, {
+    message: 'BODY_SIZE_LIMIT must look like 100kb or 1mb',
+  })
+  BODY_SIZE_LIMIT?: string;
 }
 
 export function validateEnvironment(

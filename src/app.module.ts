@@ -1,7 +1,9 @@
 import { Module } from '@nestjs/common';
+import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
 import { ScheduleModule } from '@nestjs/schedule';
+import { ThrottlerGuard, ThrottlerModule } from '@nestjs/throttler';
 import { validateEnvironment } from './config/env.validation';
 
 // Entities
@@ -38,8 +40,24 @@ import { RolesGuard } from './auth/roles.guard';
 
     // 4. Enable Task Scheduling (for the retry Cron job)
     ScheduleModule.forRoot(),
+
+    // 5. Global rate limiting baseline (sensitive endpoints override below).
+    ThrottlerModule.forRoot([
+      {
+        ttl: 60_000,
+        limit: 120,
+      },
+    ]),
   ],
   controllers: [TimeOffController],
-  providers: [TimeOffService, AuthGuard, RolesGuard],
+  providers: [
+    TimeOffService,
+    AuthGuard,
+    RolesGuard,
+    {
+      provide: APP_GUARD,
+      useClass: ThrottlerGuard,
+    },
+  ],
 })
 export class AppModule {}
