@@ -2,7 +2,6 @@ import {
   Injectable,
   BadRequestException,
   ConflictException,
-  Logger,
   NotFoundException,
   BadGatewayException,
   ForbiddenException,
@@ -17,6 +16,7 @@ import {
 } from './entities/time-off-request.entity';
 import { SyncLog } from './entities/sync-log.entity';
 import { Cron, CronExpression } from '@nestjs/schedule';
+import { logStructured, serializeError } from './observability/logger';
 import axios, { AxiosInstance } from 'axios';
 import * as http from 'http';
 import * as https from 'https';
@@ -33,7 +33,6 @@ class VersionMismatchError extends Error {
 
 @Injectable()
 export class TimeOffService {
-  private readonly logger = new Logger(TimeOffService.name);
   private readonly HCM_URL: string;
   private static readonly HCM_CRON_MAX_RETRIES = 5;
   private static readonly HCM_CRON_BATCH_SIZE = 100;
@@ -61,17 +60,30 @@ export class TimeOffService {
     return status === 429 || status >= 500;
   }
 
-  private async withHcmRetry<T>(request: () => Promise<T>): Promise<T> {
+  private async withHcmRetry<T>(
+    request: () => Promise<T>,
+    context: Record<string, unknown> = {},
+  ): Promise<T> {
     let lastError: unknown;
     for (let attempt = 1; attempt <= HCM_MAX_ATTEMPTS; attempt++) {
       try {
         return await request();
       } catch (error) {
         lastError = error;
-        if (
-          !this.isTransientHcmError(error) ||
-          attempt === HCM_MAX_ATTEMPTS
-        ) {
+        const transient = this.isTransientHcmError(error);
+        const httpStatus = (error as { response?: { status?: number } })
+          ?.response?.status;
+        const willRetry = transient && attempt < HCM_MAX_ATTEMPTS;
+        logStructured(willRetry ? 'warn' : 'error', 'hcm_request_failed', {
+          ...context,
+          attempt,
+          maxAttempts: HCM_MAX_ATTEMPTS,
+          transient,
+          httpStatus,
+          willRetry,
+          ...serializeError(error),
+        });
+        if (!willRetry) {
           throw error;
         }
         const delay = HCM_RETRY_BASE_DELAY_MS * 2 ** (attempt - 1);
@@ -240,6 +252,11 @@ export class TimeOffService {
                   }),
                 );
               } catch (e) {
+                logStructured('warn', 'balance_creation_race', {
+                  employeeId,
+                  locationId,
+                  ...serializeError(e),
+                });
                 balance = await balanceRepo.findOne({
                   where: { employeeId, locationId },
                 });
@@ -278,6 +295,13 @@ export class TimeOffService {
         // already rolled back the balance update before we get here.
         if (error instanceof VersionMismatchError) {
           attempt++;
+          logStructured('warn', 'submit_request_version_conflict', {
+            employeeId,
+            locationId,
+            requestId,
+            attempt,
+            maxRetries,
+          });
           // Wait briefly to allow the other request to finish
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
@@ -300,9 +324,28 @@ export class TimeOffService {
             );
           }
         }
+        if (
+          !(error instanceof BadRequestException) &&
+          !(error instanceof ConflictException)
+        ) {
+          logStructured('error', 'submit_request_failed', {
+            employeeId,
+            locationId,
+            requestId,
+            attempt,
+            maxRetries,
+            ...serializeError(error),
+          });
+        }
         throw error;
       }
     }
+    logStructured('warn', 'submit_request_contention_exhausted', {
+      employeeId,
+      locationId,
+      requestId,
+      maxRetries,
+    });
     throw new ConflictException(
       'High contention on balance. Please try again.',
     );
@@ -404,10 +447,17 @@ export class TimeOffService {
     // LAYER 2: real-time HCM balance check
     let hcmRes;
     try {
-      hcmRes = await this.withHcmRetry(() =>
-        this.hcmClient.get(
-          `/balances/${request.employeeId}/${request.locationId}`,
-        ),
+      hcmRes = await this.withHcmRetry(
+        () =>
+          this.hcmClient.get(
+            `/balances/${request.employeeId}/${request.locationId}`,
+          ),
+        {
+          operation: 'approve_balance_check',
+          requestId,
+          employeeId: request.employeeId,
+          locationId: request.locationId,
+        },
       );
     } catch (error) {
       const status = (error as { response?: { status?: number } })?.response
@@ -438,7 +488,12 @@ export class TimeOffService {
       }
       // HCM unavailable (transient failure after retries): optimistically
       // approve, cron will file idempotently.
-      this.logger.warn(`HCM Down. Optimistic Approval for ${requestId}`);
+      logStructured('warn', 'hcm_down_optimistic_approval', {
+        operation: 'approve_balance_check',
+        requestId,
+        employeeId: request.employeeId,
+        locationId: request.locationId,
+      });
       return await this.finalizeApproval(requestId, {
         status: RequestStatus.APPROVED,
         hcmFiled: false,
@@ -459,17 +514,24 @@ export class TimeOffService {
 
     // LAYER 3: File to HCM with a stable idempotency key (the request id).
     try {
-      await this.withHcmRetry(() =>
-        this.hcmClient.post(
-          `/time-off`,
-          {
-            requestId: request.id,
-            employeeId: request.employeeId,
-            locationId: request.locationId,
-            days: request.daysRequested,
-          },
-          { headers: { 'Idempotency-Key': request.id } },
-        ),
+      await this.withHcmRetry(
+        () =>
+          this.hcmClient.post(
+            `/time-off`,
+            {
+              requestId: request.id,
+              employeeId: request.employeeId,
+              locationId: request.locationId,
+              days: request.daysRequested,
+            },
+            { headers: { 'Idempotency-Key': request.id } },
+          ),
+        {
+          operation: 'approve_file_time_off',
+          requestId,
+          employeeId: request.employeeId,
+          locationId: request.locationId,
+        },
       );
       return await this.finalizeApproval(requestId, {
         status: RequestStatus.APPROVED,
@@ -500,7 +562,12 @@ export class TimeOffService {
       }
 
       // TRD 4.6 Resilience: local approval, cron retries with same key.
-      this.logger.warn(`HCM Down. Optimistic Approval for ${requestId}`);
+      logStructured('warn', 'hcm_down_optimistic_approval', {
+        operation: 'approve_file_time_off',
+        requestId,
+        employeeId: request.employeeId,
+        locationId: request.locationId,
+      });
       return await this.finalizeApproval(requestId, {
         status: RequestStatus.APPROVED,
         hcmFiled: false,
@@ -697,15 +764,25 @@ export class TimeOffService {
           attempt < maxAttempts - 1
         ) {
           attempt++;
+          logStructured('warn', 'batch_sync_conflict_retry', {
+            attempt,
+            maxAttempts,
+            itemCount: balances.length,
+            ...serializeError(error),
+          });
           await new Promise((resolve) => setTimeout(resolve, 20 * attempt));
           continue;
         }
         const message =
           error instanceof Error ? error.message : String(error);
         for (const item of balances) {
-          this.logger.error(
-            `Batch sync failed for ${item.employeeId}/${item.locationId}: ${message}`,
-          );
+          logStructured('error', 'batch_sync_failed', {
+            employeeId: item.employeeId,
+            locationId: item.locationId,
+            attempt,
+            maxAttempts,
+            ...serializeError(error),
+          });
         }
         await this.syncLogRepo.save(
           balances.map((item) =>
@@ -835,9 +912,13 @@ export class TimeOffService {
           nextRetryAt: null,
         },
       );
-      this.logger.warn(
-        `HCM definitively rejected request ${req.id} (${definitiveStatus}); dead-lettered`,
-      );
+      logStructured('warn', 'hcm_request_dead_lettered', {
+        requestId: req.id,
+        employeeId: req.employeeId,
+        locationId: req.locationId,
+        definitiveStatus,
+        reason: 'HCM_REJECTED',
+      });
       return;
     }
 
@@ -853,9 +934,14 @@ export class TimeOffService {
           nextRetryAt: null,
         },
       );
-      this.logger.error(
-        `HCM filing for request ${req.id} exhausted ${retryCount} retries: ${message}`,
-      );
+      logStructured('error', 'hcm_filing_retries_exhausted', {
+        requestId: req.id,
+        employeeId: req.employeeId,
+        locationId: req.locationId,
+        retryCount,
+        maxRetries: TimeOffService.HCM_CRON_MAX_RETRIES,
+        ...serializeError(error),
+      });
       return;
     }
 
@@ -870,28 +956,49 @@ export class TimeOffService {
         failureReason: `HCM_FILING_FAILED: ${message}`.slice(0, 500),
       },
     );
-    this.logger.warn(
-      `HCM filing failed for request ${req.id} (attempt ${retryCount}/${TimeOffService.HCM_CRON_MAX_RETRIES}); retrying in ${delay}ms: ${message}`,
-    );
+    logStructured('warn', 'hcm_filing_failed_retry_scheduled', {
+      requestId: req.id,
+      employeeId: req.employeeId,
+      locationId: req.locationId,
+      retryCount,
+      maxRetries: TimeOffService.HCM_CRON_MAX_RETRIES,
+      retryDelayMs: delay,
+      ...serializeError(error),
+    });
   }
 
   @Cron(CronExpression.EVERY_MINUTE)
   async retryUnfiledDeductions() {
+    try {
+      await this.retryUnfiledDeductionsCycle();
+    } catch (error) {
+      logStructured('error', 'retry_cron_failed', serializeError(error));
+    }
+  }
+
+  private async retryUnfiledDeductionsCycle() {
     const now = Date.now();
     const unfiled = await this.claimUnfiledForRetry(now);
     for (const req of unfiled) {
       try {
-        await this.withHcmRetry(() =>
-          this.hcmClient.post(
-            `/time-off`,
-            {
-              requestId: req.id,
-              employeeId: req.employeeId,
-              locationId: req.locationId,
-              days: req.daysRequested,
-            },
-            { headers: { 'Idempotency-Key': req.id } },
-          ),
+        await this.withHcmRetry(
+          () =>
+            this.hcmClient.post(
+              `/time-off`,
+              {
+                requestId: req.id,
+                employeeId: req.employeeId,
+                locationId: req.locationId,
+                days: req.daysRequested,
+              },
+              { headers: { 'Idempotency-Key': req.id } },
+            ),
+          {
+            operation: 'retry_file_time_off',
+            requestId: req.id,
+            employeeId: req.employeeId,
+            locationId: req.locationId,
+          },
         );
         await this.requestRepo.update(
           { id: req.id, status: RequestStatus.APPROVED, hcmFiled: false },
@@ -902,6 +1009,12 @@ export class TimeOffService {
           },
         );
       } catch (error) {
+        logStructured('warn', 'retry_filing_attempt_failed', {
+          requestId: req.id,
+          employeeId: req.employeeId,
+          locationId: req.locationId,
+          ...serializeError(error),
+        });
         await this.recordHcmFilingFailure(req, error);
       }
     }
@@ -912,17 +1025,24 @@ export class TimeOffService {
     const processing = await this.claimStaleProcessing(now);
     for (const req of processing) {
       try {
-        await this.withHcmRetry(() =>
-          this.hcmClient.post(
-            `/time-off`,
-            {
-              requestId: req.id,
-              employeeId: req.employeeId,
-              locationId: req.locationId,
-              days: req.daysRequested,
-            },
-            { headers: { 'Idempotency-Key': req.id } },
-          ),
+        await this.withHcmRetry(
+          () =>
+            this.hcmClient.post(
+              `/time-off`,
+              {
+                requestId: req.id,
+                employeeId: req.employeeId,
+                locationId: req.locationId,
+                days: req.daysRequested,
+              },
+              { headers: { 'Idempotency-Key': req.id } },
+            ),
+          {
+            operation: 'recover_stale_processing',
+            requestId: req.id,
+            employeeId: req.employeeId,
+            locationId: req.locationId,
+          },
         );
         await this.finalizeApproval(req.id, {
           status: RequestStatus.APPROVED,
@@ -940,9 +1060,12 @@ export class TimeOffService {
                 : `HCM_REJECTED_${definitiveStatus}`,
             releaseReserved: true,
           });
-          this.logger.warn(
-            `HCM rejected request ${req.id} (${definitiveStatus}) during recovery`,
-          );
+          logStructured('warn', 'hcm_rejected_during_recovery', {
+            requestId: req.id,
+            employeeId: req.employeeId,
+            locationId: req.locationId,
+            definitiveStatus,
+          });
         } else if (this.isTransientHcmError(error)) {
           // Transient failure: keep the optimistic approval; the unfiled loop
           // will retry the filing with the same idempotency key.
@@ -962,9 +1085,14 @@ export class TimeOffService {
               failureReason: `HCM_RETRY_EXHAUSTED: ${message}`.slice(0, 500),
               releaseReserved: true,
             });
-            this.logger.error(
-              `Finalizing request ${req.id} failed after ${retryCount} attempts: ${message}`,
-            );
+            logStructured('error', 'recovery_finalize_retries_exhausted', {
+              requestId: req.id,
+              employeeId: req.employeeId,
+              locationId: req.locationId,
+              retryCount,
+              maxRetries: TimeOffService.HCM_CRON_MAX_RETRIES,
+              ...serializeError(error),
+            });
           } else {
             const delay = this.hcmRetryDelayMs(retryCount);
             await this.requestRepo.update(
@@ -974,9 +1102,14 @@ export class TimeOffService {
                 nextRetryAt: Date.now() + delay,
               },
             );
-            this.logger.warn(
-              `Unexpected error finalizing request ${req.id}; leaving PROCESSING and retrying in ${delay}ms: ${message}`,
-            );
+            logStructured('warn', 'recovery_finalize_failed_retry_scheduled', {
+              requestId: req.id,
+              employeeId: req.employeeId,
+              locationId: req.locationId,
+              retryCount,
+              retryDelayMs: delay,
+              ...serializeError(error),
+            });
           }
         }
       }
@@ -984,8 +1117,9 @@ export class TimeOffService {
   }
 
   async manualSync(employeeId: string, locationId: string) {
-    const res = await this.withHcmRetry(() =>
-      this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
+    const res = await this.withHcmRetry(
+      () => this.hcmClient.get(`/balances/${employeeId}/${locationId}`),
+      { operation: 'manual_sync_balance', employeeId, locationId },
     );
     const hcmBalance = Number(res.data?.balance);
     if (

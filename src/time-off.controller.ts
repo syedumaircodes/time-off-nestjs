@@ -7,7 +7,6 @@ import {
   Body,
   Param,
   Headers,
-  Logger,
   Query,
   Req,
   BadRequestException,
@@ -26,14 +25,13 @@ import { RolesGuard } from './auth/roles.guard';
 import { Public, Roles } from './auth/auth.decorators';
 import type { AuthenticatedRequest } from './auth/auth.types';
 import { createHmac, timingSafeEqual } from 'crypto';
+import { logStructured } from './observability/logger';
 import type { RawBodyRequest } from '@nestjs/common';
 import type { Request } from 'express';
 
 @Controller()
 @UseGuards(AuthGuard, RolesGuard)
 export class TimeOffController {
-  private readonly logger = new Logger(TimeOffController.name);
-
   // Maximum allowed clock skew / replay window for webhook timestamps (5 min).
   private static readonly WEBHOOK_MAX_SKEW_MS = 5 * 60 * 1000;
 
@@ -199,7 +197,9 @@ export class TimeOffController {
     nonce: string | undefined,
   ): void {
     if (!signature || !timestamp || !nonce) {
-      this.logger.warn('Webhook rejected: missing authentication headers');
+      logStructured('warn', 'webhook_rejected', {
+        reason: 'missing_authentication_headers',
+      });
       throw new UnauthorizedException('Missing webhook authentication headers');
     }
 
@@ -209,7 +209,9 @@ export class TimeOffController {
 
     const secret = this.config.get<string>('HCM_WEBHOOK_SECRET');
     if (!secret) {
-      this.logger.error('HCM_WEBHOOK_SECRET is not configured');
+      logStructured('error', 'webhook_rejected', {
+        reason: 'webhook_secret_not_configured',
+      });
       throw new InternalServerErrorException(
         'Webhook authentication is not configured',
       );
@@ -217,7 +219,9 @@ export class TimeOffController {
 
     const rawBody = req.rawBody;
     if (!rawBody || rawBody.length === 0) {
-      this.logger.warn('Webhook rejected: raw request body unavailable');
+      logStructured('warn', 'webhook_rejected', {
+        reason: 'raw_body_unavailable',
+      });
       throw new UnauthorizedException('Raw request body unavailable');
     }
 
@@ -231,7 +235,9 @@ export class TimeOffController {
 
     const now = Date.now();
     if (Math.abs(now - timestampMs) > TimeOffController.WEBHOOK_MAX_SKEW_MS) {
-      this.logger.warn('Webhook rejected: timestamp outside allowed window');
+      logStructured('warn', 'webhook_rejected', {
+        reason: 'timestamp_outside_window',
+      });
       throw new UnauthorizedException('Webhook timestamp expired or invalid');
     }
 
@@ -248,7 +254,9 @@ export class TimeOffController {
       provided.length !== expected.length ||
       !timingSafeEqual(provided, expected)
     ) {
-      this.logger.warn('Invalid HMAC signature received');
+      logStructured('warn', 'webhook_rejected', {
+        reason: 'invalid_hmac_signature',
+      });
       throw new UnauthorizedException('Invalid webhook signature');
     }
 
@@ -257,7 +265,9 @@ export class TimeOffController {
       if (expiresAt <= now) this.usedNonces.delete(key);
     }
     if (this.usedNonces.has(nonce)) {
-      this.logger.warn('Webhook rejected: replayed nonce');
+      logStructured('warn', 'webhook_rejected', {
+        reason: 'replayed_nonce',
+      });
       throw new UnauthorizedException('Replayed webhook request');
     }
     this.usedNonces.set(nonce, now + TimeOffController.WEBHOOK_MAX_SKEW_MS);

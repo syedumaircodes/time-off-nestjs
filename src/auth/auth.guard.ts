@@ -3,7 +3,6 @@ import {
   ExecutionContext,
   Injectable,
   InternalServerErrorException,
-  Logger,
   UnauthorizedException,
 } from '@nestjs/common';
 import { Reflector } from '@nestjs/core';
@@ -11,11 +10,10 @@ import { ConfigService } from '@nestjs/config';
 import { IS_PUBLIC_KEY } from './auth.decorators';
 import type { AuthenticatedRequest } from './auth.types';
 import { verifyAuthToken } from './token.util';
+import { logStructured } from '../observability/logger';
 
 @Injectable()
 export class AuthGuard implements CanActivate {
-  private readonly logger = new Logger(AuthGuard.name);
-
   constructor(
     private readonly reflector: Reflector,
     private readonly config: ConfigService,
@@ -36,7 +34,9 @@ export class AuthGuard implements CanActivate {
 
     const secret = this.config.get<string>('AUTH_TOKEN_SECRET');
     if (!secret) {
-      this.logger.error('AUTH_TOKEN_SECRET is not configured');
+      logStructured('error', 'auth_configuration_missing', {
+        component: 'AUTH_TOKEN_SECRET',
+      });
       throw new InternalServerErrorException(
         'Authentication is not configured',
       );

@@ -1,4 +1,4 @@
-import { Module } from '@nestjs/common';
+import { MiddlewareConsumer, Module, NestModule } from '@nestjs/common';
 import { APP_GUARD } from '@nestjs/core';
 import { ConfigModule, ConfigService } from '@nestjs/config';
 import { TypeOrmModule } from '@nestjs/typeorm';
@@ -17,6 +17,8 @@ import { buildTypeOrmOptions } from './database/database.config';
 // Service & Controller
 import { TimeOffService } from './time-off.service';
 import { TimeOffController } from './time-off.controller';
+import { HealthController } from './health.controller';
+import { CorrelationMiddleware } from './observability/correlation.middleware';
 import { AuthGuard } from './auth/auth.guard';
 import { RolesGuard } from './auth/roles.guard';
 
@@ -49,7 +51,7 @@ import { RolesGuard } from './auth/roles.guard';
       },
     ]),
   ],
-  controllers: [TimeOffController],
+  controllers: [TimeOffController, HealthController],
   providers: [
     TimeOffService,
     AuthGuard,
@@ -60,4 +62,8 @@ import { RolesGuard } from './auth/roles.guard';
     },
   ],
 })
-export class AppModule {}
+export class AppModule implements NestModule {
+  configure(consumer: MiddlewareConsumer): void {
+    consumer.apply(CorrelationMiddleware).forRoutes('*');
+  }
+}

@@ -1,6 +1,10 @@
 import { NestFactory } from '@nestjs/core';
 import { ConfigService } from '@nestjs/config';
-import { ValidationPipe, VersioningType } from '@nestjs/common';
+import {
+  Logger,
+  ValidationPipe,
+  VersioningType,
+} from '@nestjs/common';
 import { NestExpressApplication } from '@nestjs/platform-express';
 import helmet from 'helmet';
 import { AppModule } from './app.module';
@@ -11,6 +15,9 @@ async function bootstrap() {
     rawBody: true,
   });
   const config = app.get(ConfigService);
+
+  // Flush graceful shutdown lifecycle hooks on SIGTERM/SIGINT.
+  app.enableShutdownHooks();
 
   // Standard HTTP security headers.
   app.use(helmet());
@@ -62,5 +69,11 @@ async function bootstrap() {
 
   const port = config.get<number>('PORT') ?? 3000;
   await app.listen(port);
+  Logger.log(`Time-off service listening on port ${port}`, 'Bootstrap');
 }
-bootstrap();
+
+bootstrap().catch((error: unknown) => {
+  const stack = error instanceof Error ? error.stack : String(error);
+  Logger.error('Application bootstrap failed', stack, 'Bootstrap');
+  process.exitCode = 1;
+});
