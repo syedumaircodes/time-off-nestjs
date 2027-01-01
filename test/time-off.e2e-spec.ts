@@ -1,12 +1,15 @@
 import { Test, TestingModule } from '@nestjs/testing';
 import { INestApplication, ValidationPipe } from '@nestjs/common';
 const request = require('supertest');
-import { AppModule } from '../src/app.module';
 import { RequestStatus } from '../src/entities/time-off-request.entity';
 import { TimeOffService } from '../src/time-off.service';
 import { DataSource } from 'typeorm';
 import axios from 'axios';
 import { signAuthToken } from '../src/auth/token.util';
+
+const { startHcmMock } = require('../hcm/hcm-mock') as {
+  startHcmMock: (port?: number) => Promise<any>;
+};
 
 const AUTH_TOKEN_SECRET = 'test-auth-token-secret';
 process.env.AUTH_TOKEN_SECRET = AUTH_TOKEN_SECRET;
@@ -53,14 +56,25 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
   let app: INestApplication;
   let service: TimeOffService;
   let dataSource: DataSource;
-  const HCM_MOCK_URL = 'http://localhost:3001';
+  let hcmServer: any;
+  let HCM_MOCK_URL = 'http://127.0.0.1:3001';
 
   beforeAll(async () => {
     // Isolate e2e runs from the real database file: use an ephemeral in-memory
-    // SQLite database so beforeEach cleanup can never touch real data.
+    // SQLite database so cleanup can never touch the shared database.sqlite.
     process.env.DATABASE_PATH = ':memory:';
     process.env.NODE_ENV = 'test';
 
+    // Start the HCM mock on an ephemeral port for this test run.
+    hcmServer = await startHcmMock(0);
+    const address = hcmServer.address();
+    const hcmPort = address && typeof address === 'object' ? address.port : 3001;
+    HCM_MOCK_URL = `http://127.0.0.1:${hcmPort}`;
+    process.env.HCM_BASE_URL = HCM_MOCK_URL;
+
+    // Load AppModule only after the test environment and mock URL are set;
+    // ConfigModule validates env eagerly when the module is imported.
+    const { AppModule } = require('../src/app.module') as typeof import('../src/app.module');
     const moduleFixture: TestingModule = await Test.createTestingModule({
       imports: [AppModule],
     }).compile();
@@ -71,17 +85,21 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
 
     service = app.get(TimeOffService);
     dataSource = app.get(DataSource);
+    if (dataSource.options.database !== ':memory:') {
+      throw new Error('E2E tests must run against a dedicated in-memory database');
+    }
   });
 
   beforeEach(async () => {
     await axios.post(`${HCM_MOCK_URL}/__admin/configure`, {
       forceErrorCode: null,
       forceDelay: 0,
+      reset: true,
     });
     const entities = dataSource.entityMetadatas;
     for (const entity of entities) {
       const repository = dataSource.getRepository(entity.name);
-      await repository.query(`DELETE FROM ${entity.tableName};`);
+      await repository.clear();
     }
   });
 
@@ -96,15 +114,19 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
         .set(auth(empId))
         .send({ locationId: 'loc1', days: 4 })
         .expect(201);
-      await request(app.getHttpServer())
+      const approval = await request(app.getHttpServer())
         .patch(`/api/v1/requests/${sub.body.id}/approve`)
         .set(managerAuth)
         .expect(200);
+      expect(approval.body.status).toBe(RequestStatus.APPROVED);
+      expect(approval.body.hcmFiled).toBe(true);
       const balance = await request(app.getHttpServer())
         .get(`/api/v1/employees/${empId}/balances`)
         .set(auth(empId))
         .expect(200);
+      expect(balance.body).toHaveLength(1);
       expect(balance.body[0].availableDays).toBe(6);
+      expect(balance.body[0].reservedDays).toBe(0);
     });
 
     it('should reject submission if local effective balance is insufficient', async () => {
@@ -136,9 +158,16 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
         .set(auth(empId))
         .send({ locationId: 'loc1', days: 6 });
       const [res1, res2] = await Promise.all([req1, req2]);
-      const statuses = [res1.status, res2.status];
-      expect(statuses).toContain(201);
-      expect(statuses).toContain(400);
+      const statuses = [res1.status, res2.status].sort();
+      expect(statuses).toEqual([201, 400]);
+      const balance = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/balances`)
+        .set(auth(empId))
+        .expect(200);
+      expect(balance.body[0].reservedDays).toBe(6);
+      expect(balance.body[0].reservedDays).toBeLessThanOrEqual(
+        balance.body[0].availableDays,
+      );
     });
   });
 
@@ -161,6 +190,15 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       expect(requests.body.find((r: any) => r.id === sub.body.id).status).toBe(
         RequestStatus.FAILED,
       );
+      expect(
+        requests.body.find((r: any) => r.id === sub.body.id).failureReason,
+      ).toBe('BALANCE_REDUCED_BY_HCM');
+      const balance = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/balances`)
+        .set(auth(empId))
+        .expect(200);
+      expect(balance.body[0].availableDays).toBe(5);
+      expect(balance.body[0].reservedDays).toBe(0);
     });
   });
 
@@ -179,7 +217,8 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const approval = await request(app.getHttpServer())
         .patch(`/api/v1/requests/${sub.body.id}/approve`)
-        .set(managerAuth);
+        .set(managerAuth)
+        .expect(200);
       expect(approval.body.status).toBe(RequestStatus.APPROVED);
       expect(approval.body.hcmFiled).toBe(false);
     });
@@ -247,8 +286,19 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       });
       const approval = await request(app.getHttpServer())
         .patch(`/api/v1/requests/${sub.body.id}/approve`)
-        .set(managerAuth);
-      expect(approval.status).toBe(400);
+        .set(managerAuth)
+        .expect(400);
+      expect(approval.body.message).toContain('HCM balance insufficient');
+      const requests = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/requests`)
+        .set(auth(empId))
+        .expect(200);
+      expect(requests.body[0].status).toBe(RequestStatus.FAILED);
+      const balance = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/balances`)
+        .set(auth(empId))
+        .expect(200);
+      expect(balance.body[0].reservedDays).toBe(0);
     });
   });
 
@@ -273,11 +323,17 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
         .get(`/api/v1/employees/${empId}/requests`)
         .set(auth(empId));
       expect(reqs.body.find((r: any) => r.id === sub1.body.id).status).toBe(
-        'PENDING',
+        RequestStatus.PENDING,
       );
       expect(reqs.body.find((r: any) => r.id === sub2.body.id).status).toBe(
-        'FAILED',
+        RequestStatus.FAILED,
       );
+      const balance = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/balances`)
+        .set(auth(empId))
+        .expect(200);
+      expect(balance.body[0].availableDays).toBe(4);
+      expect(balance.body[0].reservedDays).toBe(3);
     });
   });
 
@@ -296,14 +352,16 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
       }); // Simulate slow network
       const approval = await request(app.getHttpServer())
         .patch(`/api/v1/requests/${sub.body.id}/approve`)
-        .set(managerAuth);
-      expect(approval.body.status).toBe('APPROVED');
-    });
+        .set(managerAuth)
+        .expect(200);
+      expect(approval.body.status).toBe(RequestStatus.APPROVED);
+      expect(approval.body.hcmFiled).toBe(false);
+    }, 15000);
   });
 
-  describe('10. Concurrency — Lock Exhaustion (TRD 3.1 & 4.3)', () => {
-    it('should return 409 on lock exhaustion', async () => {
-      const empId = 'exhaust_user';
+  describe('10. Concurrency — Serialized Submissions (TRD 3.1 & 4.3)', () => {
+    it('should serialize concurrent submissions without double-spending', async () => {
+      const empId = 'concurrent_user';
       await signedWebhook(app, {
         balances: [{ employeeId: empId, locationId: 'loc1', balance: 100 }],
       });
@@ -314,8 +372,13 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
           .send({ locationId: 'loc1', days: 1 }),
       );
       const results = await Promise.all(requests);
-      const has409 = results.some((r) => r.status === 409);
-      expect(results.every((r) => [201, 409].includes(r.status))).toBe(true);
+      expect(results.every((r) => r.status === 201)).toBe(true);
+      const balance = await request(app.getHttpServer())
+        .get(`/api/v1/employees/${empId}/balances`)
+        .set(auth(empId))
+        .expect(200);
+      expect(balance.body[0].reservedDays).toBe(15);
+      expect(balance.body[0].availableDays).toBe(100);
     });
   });
 
@@ -497,5 +560,12 @@ describe('Time-Off Microservice Rigorous Test Suite', () => {
 
   afterAll(async () => {
     await app.close();
+    if (hcmServer) {
+      await new Promise<void>((resolve, reject) => {
+        hcmServer.close((error: Error | undefined) =>
+          error ? reject(error) : resolve(),
+        );
+      });
+    }
   });
 });

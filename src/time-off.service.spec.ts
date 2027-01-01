@@ -1,0 +1,222 @@
+import 'reflect-metadata';
+import {
+  BadGatewayException,
+  BadRequestException,
+} from '@nestjs/common';
+import { ConfigService } from '@nestjs/config';
+import { DataSource } from 'typeorm';
+import { LeaveBalance } from './entities/leave-balance.entity';
+import { TimeOffRequest, RequestStatus } from './entities/time-off-request.entity';
+import { SyncLog } from './entities/sync-log.entity';
+import { TimeOffService } from './time-off.service';
+
+const employeeId = 'employee-1';
+const locationId = 'location-1';
+
+function hcmError(status: number): Error {
+  return Object.assign(new Error(`HCM error ${status}`), {
+    isAxiosError: true,
+    response: { status },
+  });
+}
+
+describe('TimeOffService', () => {
+  let dataSource: DataSource;
+  let service: TimeOffService;
+  let balanceRepo: ReturnType<DataSource['getRepository']>;
+  let requestRepo: ReturnType<DataSource['getRepository']>;
+
+  beforeEach(async () => {
+    dataSource = new DataSource({
+      type: 'better-sqlite3',
+      database: ':memory:',
+      entities: [LeaveBalance, TimeOffRequest, SyncLog],
+      synchronize: true,
+    });
+    await dataSource.initialize();
+
+    const config = {
+      get: (key: string) =>
+        ({
+          HCM_BASE_URL: 'http://127.0.0.1:65535',
+          HCM_CONNECT_TIMEOUT_MS: 100,
+          HCM_READ_TIMEOUT_MS: 100,
+        })[key],
+    } as unknown as ConfigService;
+
+    balanceRepo = dataSource.getRepository(LeaveBalance);
+    requestRepo = dataSource.getRepository(TimeOffRequest);
+    service = new TimeOffService(
+      balanceRepo as any,
+      requestRepo as any,
+      dataSource.getRepository(SyncLog) as any,
+      dataSource,
+      config,
+    );
+  });
+
+  afterEach(async () => {
+    if (dataSource.isInitialized) {
+      await dataSource.destroy();
+    }
+  });
+
+  async function seedBalance(availableDays: number): Promise<void> {
+    await balanceRepo.save(
+      balanceRepo.create({
+        employeeId,
+        locationId,
+        availableDays,
+        reservedDays: 0,
+      }),
+    );
+  }
+
+  it('rejects requests exceeding the effective balance without writing', async () => {
+    await seedBalance(2);
+
+    await expect(
+      service.submitRequest(employeeId, locationId, 2.5),
+    ).rejects.toBeInstanceOf(BadRequestException);
+
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(2);
+    expect(balance.reservedDays).toBe(0);
+    expect(await requestRepo.count()).toBe(0);
+  });
+
+  it('rejects invalid idempotency keys', async () => {
+    await seedBalance(2);
+
+    await expect(
+      service.submitRequest(employeeId, locationId, 1, '   '),
+    ).rejects.toBeInstanceOf(BadRequestException);
+    expect(await requestRepo.count()).toBe(0);
+  });
+
+  it('rolls back reserved days when the request insert fails', async () => {
+    await seedBalance(10);
+
+    // Zero days violates the DB check constraint on daysRequestedHalfDays,
+    // exercising rollback of the preceding balance update.
+    await expect(
+      service.submitRequest(employeeId, locationId, 0),
+    ).rejects.toBeDefined();
+
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(10);
+    expect(balance.reservedDays).toBe(0);
+    expect(await requestRepo.count()).toBe(0);
+  });
+
+  it('serializes concurrent submissions and never double-spends', async () => {
+    await seedBalance(10);
+
+    const results = await Promise.allSettled(
+      Array.from({ length: 10 }, () =>
+        service.submitRequest(employeeId, locationId, 6),
+      ),
+    );
+
+    expect(results.filter((r) => r.status === 'fulfilled')).toHaveLength(1);
+    const rejected = results.filter((r) => r.status === 'rejected');
+    expect(rejected).toHaveLength(9);
+    for (const result of rejected) {
+      expect(result.status === 'rejected' && result.reason).toBeInstanceOf(
+        BadRequestException,
+      );
+    }
+
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(10);
+    expect(balance.reservedDays).toBe(6);
+    expect(await requestRepo.count()).toBe(1);
+  });
+
+  it('retries transient HCM failures and files the approved request', async () => {
+    await seedBalance(10);
+    const request = await service.submitRequest(employeeId, locationId, 6);
+    const client = (service as any).hcmClient;
+    const getSpy = jest
+      .spyOn(client, 'get')
+      .mockRejectedValueOnce(hcmError(500))
+      .mockRejectedValueOnce(hcmError(503))
+      .mockResolvedValueOnce({ data: { balance: 10 } });
+    const postSpy = jest
+      .spyOn(client, 'post')
+      .mockResolvedValueOnce({ data: { success: true } });
+
+    const approved = await service.approveRequest(request.id);
+
+    expect(getSpy).toHaveBeenCalledTimes(3);
+    expect(postSpy).toHaveBeenCalledTimes(1);
+    expect(approved.status).toBe(RequestStatus.APPROVED);
+    expect(approved.hcmFiled).toBe(true);
+
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.availableDays).toBe(4);
+    expect(balance.reservedDays).toBe(0);
+  });
+
+  it('does not retry definitive HCM 4xx failures and releases reserved days', async () => {
+    await seedBalance(10);
+    const request = await service.submitRequest(employeeId, locationId, 2);
+    const client = (service as any).hcmClient;
+    const getSpy = jest
+      .spyOn(client, 'get')
+      .mockRejectedValue(hcmError(400));
+    const postSpy = jest.spyOn(client, 'post');
+
+    await expect(service.approveRequest(request.id)).rejects.toBeInstanceOf(
+      BadGatewayException,
+    );
+
+    expect(getSpy).toHaveBeenCalledTimes(1);
+    expect(postSpy).not.toHaveBeenCalled();
+
+    const stored = await requestRepo.findOneByOrFail({ id: request.id });
+    expect(stored.status).toBe(RequestStatus.FAILED);
+    expect(stored.failureReason).toBe('HCM_BALANCE_CHECK_REJECTED');
+    const balance = await balanceRepo.findOneByOrFail({ employeeId, locationId });
+    expect(balance.reservedDays).toBe(0);
+  });
+
+  it('records a retryable failure when the cron cannot file to HCM', async () => {
+    await balanceRepo.save(
+      balanceRepo.create({
+        employeeId,
+        locationId,
+        availableDays: 8,
+        reservedDays: 0,
+      }),
+    );
+    const request = await requestRepo.save(
+      requestRepo.create({
+        employeeId,
+        locationId,
+        daysRequested: 2,
+        status: RequestStatus.APPROVED,
+        hcmFiled: false,
+      }),
+    );
+    const client = (service as any).hcmClient;
+    const postSpy = jest
+      .spyOn(client, 'post')
+      .mockRejectedValue(hcmError(500));
+
+    await service.retryUnfiledDeductions();
+
+    expect(postSpy).toHaveBeenCalledTimes(3);
+    for (const call of postSpy.mock.calls) {
+      expect(call[2]).toEqual({
+        headers: { 'Idempotency-Key': request.id },
+      });
+    }
+    const stored = await requestRepo.findOneByOrFail({ id: request.id });
+    expect(stored.status).toBe(RequestStatus.APPROVED);
+    expect(stored.hcmFiled).toBe(false);
+    expect(stored.hcmRetryCount).toBe(1);
+    expect(stored.failureReason).toContain('HCM_FILING_FAILED');
+    expect(stored.nextRetryAt).toBeGreaterThan(Date.now());
+  });
+});
