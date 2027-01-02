@@ -134,13 +134,92 @@ Batch webhooks and manual sync update cached balances and evaluate pending reque
 
 - [Bun](https://bun.sh) for installing dependencies, running the service, and running tests.
 
-### 1. Install dependencies
+### Quickstart (mock HCM + service + demo tokens)
 
 ```bash
 bun install
+bun run quickstart
 ```
 
-### 2. Start the mock HR/HCM server (local development only)
+The quickstart script (`scripts/quickstart.ts`) is the fastest way to explore the API locally. It:
+
+- Starts the mock HR/HCM server on `http://127.0.0.1:3001`.
+- Starts the time-off service on `http://127.0.0.1:3000` using `quickstart.sqlite` (gitignored and kept separate from `database.sqlite`) with the versioned migrations applied.
+- Seeds demo balances from the mock: `emp123/loc1 = 15` days and `emp456/loc1 = 5` days.
+- Mints one-hour demo bearer tokens for `emp123` (employee), `mgr-1` (manager), and `admin-1` (admin).
+- Prints ready-to-paste `export` lines and copy-paste curl examples.
+
+Press `Ctrl+C` to stop both processes. Tokens expire after one hour; rerun `bun run quickstart` to mint fresh ones. Optional environment overrides: `PORT`, `HCM_MOCK_PORT`, `QUICKSTART_DB` (defaults to `quickstart.sqlite`), `AUTH_TOKEN_SECRET`, and `HCM_WEBHOOK_SECRET`. Delete `quickstart.sqlite` to start from a clean database.
+
+### Copy-paste curl examples
+
+In a second terminal, paste the `export` lines printed by the quickstart (or set the tokens manually). Then try the flows below:
+
+```bash
+export API_URL=http://127.0.0.1:3000
+export EMPLOYEE_TOKEN="<token printed by quickstart>"
+export MANAGER_TOKEN="<token printed by quickstart>"
+export ADMIN_TOKEN="<token printed by quickstart>"
+export HCM_WEBHOOK_SECRET="<webhook secret printed by quickstart>"
+```
+
+```bash
+# Health check (no auth)
+curl -s $API_URL/api/v1/health
+
+# Employee balances (emp123, loc1 -> 15 days seeded from mock)
+curl -s -H "Authorization: Bearer $EMPLOYEE_TOKEN" \
+  $API_URL/api/v1/employees/emp123/balances
+
+# Submit a 2-day request. Idempotency-Key makes retries safe; change the
+# key (or omit it) to submit another request.
+curl -s -X POST $API_URL/api/v1/employees/emp123/requests \
+  -H "Authorization: Bearer $EMPLOYEE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -H "Idempotency-Key: demo-request-1" \
+  -d '{"locationId":"loc1","days":2}'
+
+# List emp123's requests (copy the returned request id for the next step)
+curl -s -H "Authorization: Bearer $EMPLOYEE_TOKEN" \
+  $API_URL/api/v1/employees/emp123/requests
+
+# Approve a pending request as manager (replace REQUEST_ID)
+curl -s -X PATCH $API_URL/api/v1/requests/REQUEST_ID/approve \
+  -H "Authorization: Bearer $MANAGER_TOKEN"
+
+# Reject a pending request as manager (replace REQUEST_ID)
+curl -s -X PATCH $API_URL/api/v1/requests/REQUEST_ID/reject \
+  -H "Authorization: Bearer $MANAGER_TOKEN"
+
+# Cancel your own pending request (replace REQUEST_ID)
+curl -s -X DELETE $API_URL/api/v1/employees/emp123/requests/REQUEST_ID \
+  -H "Authorization: Bearer $EMPLOYEE_TOKEN"
+
+# Admin: refresh emp123/loc1 balance from the mock HCM
+curl -s -X POST $API_URL/api/v1/sync/employees/emp123/locations/loc1 \
+  -H "Authorization: Bearer $ADMIN_TOKEN"
+```
+
+Signed webhook example (replay-protected; uses the same raw body bytes for the signature and the request):
+
+```bash
+BODY='{"balances":[{"employeeId":"emp123","locationId":"loc1","balance":12}]}'
+TS=$(date +%s)
+NONCE="demo-nonce-$(date +%s%N)"
+SIG=$(printf '%s.%s.%s' "$TS" "$NONCE" "$BODY" \
+  | openssl dgst -sha256 -hmac "$HCM_WEBHOOK_SECRET" -hex | sed 's/^.* //')
+
+curl -s -X POST $API_URL/api/v1/webhooks/hcm/balances \
+  -H "Content-Type: application/json" \
+  -H "x-hcm-signature: $SIG" \
+  -H "x-hcm-timestamp: $TS" \
+  -H "x-hcm-nonce: $NONCE" \
+  -d "$BODY"
+```
+
+### Manual setup
+
+#### 1. Start the mock HR/HCM server (local development only)
 
 The mock simulates the external HR system, including balance lookups, deductions, idempotency, and failure modes. It binds to `127.0.0.1`, refuses to run with `NODE_ENV=production`, and requires explicit opt-in for local development:
 
@@ -150,7 +229,7 @@ HCM_MOCK_ALLOW_LOCAL=true bun hcm/hcm-mock.js
 
 The test suite starts and stops its own mock automatically on an ephemeral loopback port.
 
-### 3. Configure environment variables
+#### 2. Configure environment variables
 
 Required values are validated at startup; missing or invalid configuration fails fast.
 
@@ -168,7 +247,7 @@ export CORS_ORIGINS="https://app.example.com"           # optional, comma-separa
 
 API tokens are HTTP Bearer tokens signed with HMAC-SHA256 using `AUTH_TOKEN_SECRET`. Mint tokens with `signAuthToken({ employeeId, role }, secret)` from `src/auth/token.util.ts`. Roles are `employee`, `manager`, and `admin`; tokens include an expiry (default one hour).
 
-### 4. Start the service
+#### 3. Start the service
 
 ```bash
 bun run start
@@ -296,6 +375,8 @@ src/
   time-off.*       Core service, controller, and tests
 hcm/
   hcm-mock.js      Local/test HR system simulator
+scripts/
+  quickstart.ts    Starts mock + service, mints demo tokens, prints curls
 test/
   time-off.e2e.spec.ts   End-to-end suite
 ```
